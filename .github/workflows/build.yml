@@ -69,9 +69,8 @@ jobs:
           GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/acc-pro-relay-darwin-arm64 ./cmd/relay
 
           cp deploy.sh dist/deploy.sh
-          cp 安装教程.md dist/INSTALL-CN.md
           chmod +x dist/deploy.sh
-          (cd dist && sha256sum acc-pro-relay-* deploy.sh INSTALL-CN.md > SHA256SUMS.txt)
+          (cd dist && sha256sum acc-pro-relay-* deploy.sh > SHA256SUMS.txt)
           ls -lh dist/
 
       - name: Determine release tag
@@ -99,5 +98,4 @@ jobs:
             dist/acc-pro-relay-darwin-amd64
             dist/acc-pro-relay-darwin-arm64
             dist/deploy.sh
-            dist/INSTALL-CN.md
             dist/SHA256SUMS.txt
