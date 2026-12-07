@@ -42,19 +42,28 @@
 
 ## 快速部署
 
+> 📖 完整图文步骤（含 **IP + 高位端口免备案部署**、**80/443 域名 HTTPS**、**宝塔共存**、**安全组放行**、**`api9.seox9.com` 配置与验证**）请直接查看 👉 **[安装教程.md](./安装教程.md)**
+
 ### 方式一：Linux 一键部署脚本（推荐用于中国中转机）
 
-从 [Releases](https://github.com/xmg665/acc-pro-relay/releases/tag/latest) 下载对应架构的二进制与 `deploy.sh`，或使用以下命令安装：
+从 [Releases](https://github.com/xmg665/acc-pro-relay/releases/tag/latest) 下载对应架构的二进制与 `deploy.sh`，上传到中国服务器后执行：
 
 ```bash
-# 1. 本地上传二进制后一键安装为 systemd 服务（适合私有仓库 / 国内机）
 chmod +x deploy.sh
+
+# 1. 免备案直接用 IP + 高位端口访问（最常用：后台 19090，反代入口 20880，关闭 443）
+sudo bash deploy.sh --local ./acc-pro-relay-linux-amd64 \
+  --admin-addr :19090 \
+  --http-addr :20880 \
+  --https-addr ""
+
+# 2. 有已备案域名走标准 80/443（干净服务器）
 sudo bash deploy.sh --local ./acc-pro-relay-linux-amd64 \
   --admin-addr :19090 \
   --http-addr :80 \
   --https-addr :443
 
-# 2. 或直接携带私有仓库 GitHub Token 在线安装/升级
+# 3. 或直接携带私有仓库 GitHub Token 在线安装/升级
 sudo bash deploy.sh --token <你的GitHub_PAT>
 
 # 查看状态与日志
