@@ -80,6 +80,26 @@ type GlobalSettings struct {
 	DefaultBlockStatus   int    `json:"default_block_status"`    // 403 or 404
 	EnableHTTP2Upstream  bool   `json:"enable_http2_upstream"`   // Default true
 	HideServerBanner     bool   `json:"hide_server_banner"`      // Default true
+	ProxyPaused          bool   `json:"proxy_paused"`            // Master switch: true = pause all public reverse proxy traffic
+}
+
+type SystemInfo struct {
+	Version          string `json:"version"`
+	GOOS             string `json:"goos"`
+	GOARCH           string `json:"goarch"`
+	ExpectedAsset    string `json:"expected_asset"`
+	ExecPath         string `json:"exec_path"`
+	DBPath           string `json:"db_path"`
+	PID              int    `json:"pid"`
+	IsRoot           bool   `json:"is_root"`
+	SystemdAvailable bool   `json:"systemd_available"`
+	SystemdInstalled bool   `json:"systemd_installed"`
+	ServiceActive    bool   `json:"service_active"`
+	AutostartEnabled bool   `json:"autostart_enabled"`
+	ProxyPaused      bool   `json:"proxy_paused"`
+	CanSelfUpdate    bool   `json:"can_self_update"`
+	CanManageService bool   `json:"can_manage_service"`
+	UptimeSec        int64  `json:"uptime_sec"`
 }
 
 func DefaultGlobalSettings() GlobalSettings {

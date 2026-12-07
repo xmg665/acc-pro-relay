@@ -515,6 +515,28 @@ func (e *Engine) serveProxy(w http.ResponseWriter, r *http.Request, boundPort in
 	}
 
 	snap := e.snap.Load()
+	if snap.settings.ProxyPaused {
+		e.blockedCount.Add(1)
+		lat := time.Since(start)
+		e.recordStatus(http.StatusServiceUnavailable, lat)
+		w.Header().Set("Retry-After", "30")
+		http.Error(w, "Service Paused", http.StatusServiceUnavailable)
+		e.appendLog(model.AccessLogEntry{
+			Time:        start,
+			RouteName:   "[总开关已关闭]",
+			ClientIP:    extractClientIP(r, ""),
+			Method:      r.Method,
+			Host:        r.Host,
+			Path:        r.URL.RequestURI(),
+			Status:      http.StatusServiceUnavailable,
+			LatencyMs:   lat.Milliseconds(),
+			CacheStatus: "BLOCKED",
+			UserAgent:   r.UserAgent(),
+			Error:       "反代总开关已关闭（维护暂停中）",
+		})
+		return
+	}
+
 	host := stripPort(strings.ToLower(r.Host))
 	cr := matchRoute(snap.routes, host, r.URL.Path, boundPort)
 	if cr == nil {

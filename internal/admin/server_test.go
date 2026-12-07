@@ -5,19 +5,24 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
 	"math/big"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +42,7 @@ type testHarness struct {
 	cfg      config.Config
 	store    *store.Store
 	engine   *proxy.Engine
+	srv      *admin.Server
 	adminSrv *httptest.Server
 	proxySrv *httptest.Server
 	client   *http.Client
@@ -95,6 +101,7 @@ func newTestHarness(t *testing.T, adminPath string) *testHarness {
 		cfg:      cfg,
 		store:    st,
 		engine:   eng,
+		srv:      srv,
 		adminSrv: adminTS,
 		proxySrv: proxyTS,
 		client:   client,
@@ -970,4 +977,155 @@ func TestCacheEncodingOversizeAndDomainPriority(t *testing.T) {
 		t.Fatalf("oversize response must not be truncated: expected len=%d got status=%d len=%d", len(largeBody), rL.StatusCode, len(bL))
 	}
 }
+
+func TestSystemOpsSwitchUploadUpdateAndUninstall(t *testing.T) {
+	h := newTestHarness(t, "")
+	h.login()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer origin.Close()
+
+	// Create active route
+	resp, body := h.doJSON(http.MethodPost, "/api/routes", model.Route{
+		Name:       "switch-test",
+		Enabled:    true,
+		Domains:    []string{"*"},
+		PathPrefix: "/",
+		Upstreams:  []model.Upstream{{URL: origin.URL, Weight: 10, Enabled: true}},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create route failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	// 1) System info endpoint
+	resp, body = h.doJSON(http.MethodGet, "/api/system/info", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"goos":"`+runtime.GOOS+`"`) {
+		t.Fatalf("system info failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	// 2) Master proxy pause switch -> 503 immediately -> resume -> 200 immediately
+	rBefore, _ := http.Get(h.proxySrv.URL + "/ping")
+	rBefore.Body.Close()
+	if rBefore.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 before pause, got %d", rBefore.StatusCode)
+	}
+
+	resp, body = h.doJSON(http.MethodPost, "/api/system/proxy-switch", map[string]bool{"paused": true})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"proxy_paused":true`) {
+		t.Fatalf("pause switch failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	// Saving unrelated global settings must preserve proxy_paused=true
+	gs := model.DefaultGlobalSettings()
+	gs.SiteTitle = "维护模式测试"
+	resp, _ = h.doJSON(http.MethodPut, "/api/settings", gs)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save settings failed: %d", resp.StatusCode)
+	}
+
+	rPaused, _ := http.Get(h.proxySrv.URL + "/ping")
+	rPaused.Body.Close()
+	if rPaused.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when proxy paused, got %d", rPaused.StatusCode)
+	}
+
+	resp, _ = h.doJSON(http.MethodPost, "/api/system/proxy-switch", map[string]bool{"paused": false})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resume switch failed: %d", resp.StatusCode)
+	}
+	rResumed, _ := http.Get(h.proxySrv.URL + "/ping")
+	rResumed.Body.Close()
+	if rResumed.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after resume, got %d", rResumed.StatusCode)
+	}
+
+	// 3) Offline binary upload self-update (for China servers without GitHub access)
+	fakeBinDir := t.TempDir()
+	fakeExecPath := filepath.Join(fakeBinDir, "acc-pro-relay")
+	if runtime.GOOS == "windows" {
+		fakeExecPath += ".exe"
+	}
+	oldContent := []byte("OLD-BINARY-CONTENT-v1")
+	if err := os.WriteFile(fakeExecPath, oldContent, 0755); err != nil {
+		t.Fatal(err)
+	}
+	var restarted atomic.Bool
+	h.srv.SetSysOpsHooks(&admin.SysOpsHooks{
+		ExecPathFn: func() (string, error) { return fakeExecPath, nil },
+		VerifyBinaryFn: func(tmpPath string) (string, error) {
+			return "acc-pro-relay v2.0.0-uploaded", nil
+		},
+		RestartFn: func(execPath string) {
+			restarted.Store(true)
+		},
+		MinUploadBytes: 16,
+	})
+
+	uploadFile := func(filename string, payload []byte) (*http.Response, []byte) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		fw, err := mw.CreateFormFile("file", filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write(payload)
+		_ = mw.Close()
+		req, _ := http.NewRequest(http.MethodPost, h.apiURL("/api/system/upload-update"), &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		res, err := h.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res, b
+	}
+
+	// 3a) Invalid magic header MUST be rejected (400) and NOT overwrite executable
+	badResp, badBody := uploadFile("not-a-binary.txt", []byte("hello world not an executable binary"))
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid binary magic, got %d %s", badResp.StatusCode, string(badBody))
+	}
+
+	// 3b) Valid platform magic header succeeds, swaps executable atomically, creates .bak, and invokes restart
+	var magic []byte
+	switch runtime.GOOS {
+	case "linux":
+		magic = []byte{0x7f, 'E', 'L', 'F'}
+	case "windows":
+		magic = []byte{'M', 'Z', 0x90, 0x00}
+	default:
+		magic = []byte{0xcf, 0xfa, 0xed, 0xfe}
+	}
+	newPayload := append(magic, []byte("-NEW-ACC-PRO-RELAY-BINARY-v2.0.0-DATA")...)
+	expectedSum := sha256.Sum256(newPayload)
+
+	okResp, okBody := uploadFile("acc-pro-relay-new", newPayload)
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid binary upload, got %d %s", okResp.StatusCode, string(okBody))
+	}
+	if !strings.Contains(string(okBody), hex.EncodeToString(expectedSum[:])) || !strings.Contains(string(okBody), "v2.0.0-uploaded") {
+		t.Fatalf("unexpected upload response: %s", string(okBody))
+	}
+	if !restarted.Load() {
+		t.Fatalf("expected restart hook to be triggered after upload update")
+	}
+	gotNew, err := os.ReadFile(fakeExecPath)
+	if err != nil || !bytes.Equal(gotNew, newPayload) {
+		t.Fatalf("executable was not atomically replaced: err=%v len=%d", err, len(gotNew))
+	}
+	gotBak, err := os.ReadFile(fakeExecPath + ".bak")
+	if err != nil || !bytes.Equal(gotBak, oldContent) {
+		t.Fatalf("backup .bak does not match previous binary: err=%v got=%q", err, string(gotBak))
+	}
+
+	// 4) Uninstall guard rejects missing/wrong confirmation string
+	resp, _ = h.doJSON(http.MethodPost, "/api/system/uninstall", map[string]any{"confirm": "yes", "purge_data": false})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong uninstall confirm, got %d", resp.StatusCode)
+	}
+}
+
 

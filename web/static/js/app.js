@@ -15,6 +15,7 @@ const State = {
   bans: [],
   autoRefresh: true,
   settings: null,
+  sysInfo: null,
   timer: null,
   searchTimer: null,
 };
@@ -86,6 +87,27 @@ const API = {
   getSettings() { return this.req("/api/settings"); },
   saveSettings(body) { return this.req("/api/settings", { method: "PUT", body }); },
   importConfig(bundle) { return this.req("/api/import", { method: "POST", body: bundle }); },
+  systemInfo() { return this.req("/api/system/info"); },
+  setProxySwitch(paused) { return this.req("/api/system/proxy-switch", { method: "POST", body: { paused } }); },
+  setAutostart(enabled) { return this.req("/api/system/autostart", { method: "POST", body: { enabled } }); },
+  restartService() { return this.req("/api/system/restart", { method: "POST" }); },
+  uninstallService(confirm, purge_data) { return this.req("/api/system/uninstall", { method: "POST", body: { confirm, purge_data } }); },
+  async uploadUpdate(file) {
+    const fd = new FormData();
+    fd.append("file", file);
+    const resp = await fetch(this.url("/api/system/upload-update"), {
+      method: "POST",
+      credentials: "same-origin",
+      body: fd,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const err = new Error(data.error || `上传更新失败 (HTTP ${resp.status})`);
+      err.status = resp.status;
+      throw err;
+    }
+    return data;
+  },
 };
 
 const UI = {
@@ -290,8 +312,46 @@ const App = {
   },
 
   async loadSettings() {
-    State.settings = await API.getSettings();
+    const [gs, sys] = await Promise.all([
+      API.getSettings(),
+      API.systemInfo().catch(() => null),
+    ]);
+    State.settings = gs;
+    State.sysInfo = sys;
     this.render();
+  },
+
+  waitAndReloadAfterRestart(msg) {
+    UI.openModal(`
+      <div class="modal-panel" style="max-width:420px;">
+        <div class="modal-header"><h3>🔄 服务正在重启</h3></div>
+        <div class="modal-body">
+          <p style="margin:0 0 8px;">${UI.esc(msg || "正在重启服务，请稍候...")}</p>
+          <p id="reconnect-status" style="margin:0;font-size:12.5px;color:var(--text-muted);">正在等待服务重新上线...</p>
+        </div>
+      </div>
+    `);
+    let tries = 0;
+    const poll = setInterval(async () => {
+      tries++;
+      try {
+        const resp = await fetch(API.url("/api/health"), { cache: "no-store" });
+        if (resp.ok && tries >= 2) {
+          clearInterval(poll);
+          UI.closeModal();
+          UI.toast("服务已重启上线，正在刷新界面...");
+          setTimeout(() => location.reload(), 400);
+        }
+      } catch {
+        const el = document.getElementById("reconnect-status");
+        if (el) el.textContent = `服务重启中，正在重试连接 (${tries})...`;
+      }
+      if (tries >= 25) {
+        clearInterval(poll);
+        const el = document.getElementById("reconnect-status");
+        if (el) el.textContent = "等待超时，请手动刷新页面检查服务状态。";
+      }
+    }, 1200);
   },
 
   render() {
@@ -396,7 +456,14 @@ const App = {
     const d = State.dashboard;
     if (!d) return `<div class="card card-pad">加载中...</div>`;
     const m = d.metrics;
+    const paused = !!d.settings?.proxy_paused;
     return `
+      ${paused ? `
+        <div class="pause-banner">
+          <div><strong>⏸ 反代总开关当前已关闭</strong>：所有对外反代请求暂时返回 503 维护状态（后台管理面板不受影响）。</div>
+          <button class="btn btn-primary btn-sm" id="btn-resume-proxy">▶️ 立即恢复反代</button>
+        </div>
+      ` : ""}
       <div class="page-header">
         <div>
           <h1 class="page-title">实时运行总览</h1>
@@ -404,7 +471,11 @@ const App = {
             运行时间 ${UI.fmtUptime(m.uptime_sec)} · HTTP 监听 <span class="mono">${UI.esc(d.http_addr || "未启用")}</span> · HTTPS 监听 <span class="mono">${UI.esc(d.https_addr || "未启用")}</span>
           </p>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <label class="btn btn-sm" style="gap:8px;cursor:pointer;" title="一键开启或暂停全站反代转发">
+            <span>${paused ? "⏸ 反代已暂停" : "🟢 反代运行中"}</span>
+            <span class="switch"><input type="checkbox" id="dash-proxy-switch" ${paused ? "" : "checked"}><span class="switch-track"></span></span>
+          </label>
           <button class="btn btn-sm" id="btn-toggle-auto">${State.autoRefresh ? "⏸ 暂停自动刷新" : "▶️ 开启自动刷新"}</button>
           <button class="btn btn-sm" id="btn-purge-all">🧹 清空全部缓存 (${m.cache_entries})</button>
           <button class="btn btn-primary btn-sm" id="btn-quick-new-route">＋ 新建反代路由</button>
@@ -914,11 +985,92 @@ const App = {
 
   renderSettings() {
     const s = State.settings || {};
+    const sys = State.sysInfo || {};
+    const paused = !!s.proxy_paused;
+    const expectedAsset = sys.expected_asset || "acc-pro-relay-linux-amd64";
     return `
       <div class="page-header">
         <div>
-          <h1 class="page-title">系统设置与配置备份</h1>
-          <p class="page-desc">调整全局连接池、缓存内存上限、导出/导入 JSON 备份或修改管理员密码。</p>
+          <h1 class="page-title">系统设置 · 服务运维 · 在线更新</h1>
+          <p class="page-desc">反代总开关、开机自启、国内机离线上传二进制在线更新、一键卸载及全局参数配置。</p>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <span class="badge badge-info">版本 ${UI.esc(sys.version || "dev")}</span>
+          <span class="badge">${UI.esc(sys.goos || "-")}/${UI.esc(sys.goarch || "-")}</span>
+          ${sys.pid ? `<span class="badge mono">PID ${sys.pid}</span>` : ""}
+        </div>
+      </div>
+
+      <div class="card card-pad" style="margin-bottom:14px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+          <h3 style="margin:0;font-size:15.5px;">🖥️ 服务开关 · 开机自启 · 国内上传更新 · 一键卸载</h3>
+          <span class="mono" style="font-size:11.5px;color:var(--text-muted);word-break:break-all;">${UI.esc(sys.exec_path || "")}</span>
+        </div>
+
+        <div class="grid-3" style="margin-bottom:14px;">
+          <div class="sys-box">
+            <div style="min-width:0;">
+              <div style="font-weight:600;font-size:13.5px;">🔌 反代总开关</div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">${paused ? "已暂停（对外返回 503，后台仍可用）" : "运行中（正常对外转发流量）"}</div>
+            </div>
+            <label class="switch" title="开启或暂停全部反代转发">
+              <input type="checkbox" id="sys-proxy-switch" ${paused ? "" : "checked"}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="sys-box">
+            <div style="min-width:0;">
+              <div style="font-weight:600;font-size:13.5px;">🚀 开机自启</div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
+                ${sys.can_manage_service
+                  ? (sys.autostart_enabled
+                    ? (sys.goos === "windows" ? "已开启 Windows 开机自启" : "已开启 systemd 开机自启")
+                    : "未开启开机自启（点击右侧开关开启）")
+                  : `需 Linux root + systemd（当前 ${UI.esc(sys.goos || "-")}）`}
+              </div>
+            </div>
+            <label class="switch" title="切换系统开机自启">
+              <input type="checkbox" id="sys-autostart-switch" ${sys.autostart_enabled ? "checked" : ""} ${sys.can_manage_service ? "" : "disabled"}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="sys-box">
+            <div style="min-width:0;">
+              <div style="font-weight:600;font-size:13.5px;">🔄 进程控制</div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">平滑重启反代面板进程</div>
+            </div>
+            <button type="button" class="btn btn-sm" id="btn-sys-restart">🔄 重启服务</button>
+          </div>
+        </div>
+
+        <div class="sub-box" style="margin-bottom:0;">
+          <div style="font-weight:600;font-size:13.5px;margin-bottom:4px;">📦 国内机离线上传在线更新（无需服务器访问 GitHub）</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
+            国内中转机直连 GitHub 较慢或不通时，直接在本地电脑下载新版 <span class="mono">${UI.esc(expectedAsset)}</span> 在此上传。后台会自动校验文件格式与 CPU 架构、备份旧版为 <span class="mono">.bak</span>、原子替换并平滑重启。
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <input type="file" id="update-bin-input" class="input" style="flex:1;min-width:220px;max-width:420px;padding:6px 10px;">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-upload-update" ${sys.can_self_update === false ? "disabled" : ""}>⬆️ 上传并在线更新</button>
+          </div>
+          <div id="upload-update-status" style="font-size:12px;color:var(--text-muted);margin-top:6px;"></div>
+        </div>
+
+        <div class="danger-zone">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div>
+              <div style="font-weight:600;font-size:13.5px;color:var(--danger);">🗑️ 一键卸载反代服务</div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">停止并移除 systemd 开机自启服务与程序文件；Linux SSH 下也可执行 <span class="mono">sudo bash deploy.sh --uninstall</span></div>
+            </div>
+            <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+              <label class="checkbox-line" style="font-size:12.5px;">
+                <input type="checkbox" id="chk-uninstall-purge">
+                <span>同时清空数据库与配置</span>
+              </label>
+              <button type="button" class="btn btn-danger btn-sm" id="btn-sys-uninstall">🗑️ 卸载服务</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1041,6 +1193,121 @@ const App = {
 
     const quickNew = document.getElementById("btn-quick-new-route");
     if (quickNew) quickNew.onclick = () => { State.tab = "routes"; this.openRouteModal(null); };
+
+    const handleMasterProxyToggle = async (paused) => {
+      try {
+        const res = await API.setProxySwitch(paused);
+        UI.toast(res.message);
+        if (State.tab === "dashboard") await this.loadDashboard(false);
+        else await this.loadSettings();
+      } catch (err) {
+        UI.toast(err.message, "error");
+        this.render();
+      }
+    };
+    const dashSwitch = document.getElementById("dash-proxy-switch");
+    if (dashSwitch) dashSwitch.onchange = () => handleMasterProxyToggle(!dashSwitch.checked);
+    const resumeBtn = document.getElementById("btn-resume-proxy");
+    if (resumeBtn) resumeBtn.onclick = () => handleMasterProxyToggle(false);
+    const sysSwitch = document.getElementById("sys-proxy-switch");
+    if (sysSwitch) sysSwitch.onchange = () => handleMasterProxyToggle(!sysSwitch.checked);
+
+    const autoStartSwitch = document.getElementById("sys-autostart-switch");
+    if (autoStartSwitch) {
+      autoStartSwitch.onchange = async () => {
+        try {
+          const res = await API.setAutostart(autoStartSwitch.checked);
+          if (res.system) State.sysInfo = res.system;
+          UI.toast(res.message);
+          this.render();
+        } catch (err) {
+          UI.toast(err.message, "error");
+          autoStartSwitch.checked = !autoStartSwitch.checked;
+        }
+      };
+    }
+
+    const restartBtn = document.getElementById("btn-sys-restart");
+    if (restartBtn) {
+      restartBtn.onclick = () => {
+        UI.confirmDialog("重启反代服务", "确定重启 acc-pro-relay 进程吗？重启耗时约 2~3 秒。", async () => {
+          try {
+            const res = await API.restartService();
+            this.waitAndReloadAfterRestart(res.message);
+          } catch (err) {
+            UI.toast(err.message, "error");
+          }
+        }, false);
+      };
+    }
+
+    const uploadBtn = document.getElementById("btn-upload-update");
+    const uploadInput = document.getElementById("update-bin-input");
+    if (uploadBtn && uploadInput) {
+      uploadBtn.onclick = async () => {
+        const file = uploadInput.files?.[0];
+        if (!file) {
+          UI.toast("请先选择要上传的新版本二进制文件", "error");
+          return;
+        }
+        const statusEl = document.getElementById("upload-update-status");
+        uploadBtn.disabled = true;
+        uploadBtn.textContent = "上传并校验中...";
+        if (statusEl) statusEl.textContent = `正在上传 ${file.name} (${UI.fmtBytes(file.size)}) 并执行架构与版本自检...`;
+        try {
+          const res = await API.uploadUpdate(file);
+          if (statusEl) statusEl.textContent = res.message;
+          UI.toast(res.message);
+          this.waitAndReloadAfterRestart(res.message);
+        } catch (err) {
+          UI.toast(err.message, "error");
+          if (statusEl) statusEl.innerHTML = `<span style="color:var(--danger);">${UI.esc(err.message)}</span>`;
+          uploadBtn.disabled = false;
+          uploadBtn.textContent = "⬆️ 上传并在线更新";
+        }
+      };
+    }
+
+    const uninstallBtn = document.getElementById("btn-sys-uninstall");
+    if (uninstallBtn) {
+      uninstallBtn.onclick = () => {
+        const purge = !!document.getElementById("chk-uninstall-purge")?.checked;
+        UI.openModal(`
+          <div class="modal-panel" style="max-width:440px;">
+            <div class="modal-header"><h3 style="color:var(--danger);">⚠️ 确认卸载反代服务</h3><button class="btn btn-sm" id="un-x">✕</button></div>
+            <div class="modal-body">
+              <p style="margin:0 0 10px;color:var(--text-2);">
+                即将停止服务并移除 systemd 自启项与可执行文件${purge ? "，并<strong>清空所有数据库与配置</strong>" : "（保留数据目录）"}。
+              </p>
+              <div class="form-group" style="margin-bottom:0;">
+                <label class="form-label">请输入大写 <span class="mono">UNINSTALL</span> 确认：</label>
+                <input class="input mono" id="un-confirm-input" placeholder="UNINSTALL" autocomplete="off">
+              </div>
+            </div>
+            <div class="modal-footer">
+              <button class="btn btn-sm" id="un-cancel">取消</button>
+              <button class="btn btn-danger btn-sm" id="un-ok">确认卸载</button>
+            </div>
+          </div>
+        `);
+        document.getElementById("un-x").onclick = () => UI.closeModal();
+        document.getElementById("un-cancel").onclick = () => UI.closeModal();
+        document.getElementById("un-ok").onclick = async () => {
+          const val = document.getElementById("un-confirm-input")?.value?.trim() || "";
+          if (val !== "UNINSTALL") {
+            UI.toast("请准确输入大写的 UNINSTALL", "error");
+            return;
+          }
+          try {
+            const res = await API.uninstallService(val, purge);
+            UI.closeModal();
+            UI.toast(res.message);
+          } catch (err) {
+            UI.toast(err.message, "error");
+          }
+        };
+      };
+    }
 
     const newRoute = document.getElementById("btn-new-route");
     if (newRoute) newRoute.onclick = () => this.openRouteModal(null);

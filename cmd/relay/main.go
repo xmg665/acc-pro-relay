@@ -42,6 +42,7 @@ func main() {
 		return
 	}
 
+	cfg.Version = version
 	cfg.AdminPath = strings.TrimRight(strings.TrimSpace(cfg.AdminPath), "/")
 
 	st, err := store.Open(cfg.DBPath, cfg)

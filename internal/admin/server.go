@@ -27,9 +27,14 @@ type Server struct {
 	engine   *proxy.Engine
 	staticFS fs.FS
 	mux      *http.ServeMux
+	sysHooks *SysOpsHooks
 
 	loginMu   sync.Mutex
 	loginHits map[string][]time.Time
+}
+
+func (s *Server) SetSysOpsHooks(h *SysOpsHooks) {
+	s.sysHooks = h
 }
 
 func NewServer(cfg config.Config, st *store.Store, eng *proxy.Engine, staticFS fs.FS) *Server {
@@ -106,6 +111,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/settings", s.requireAuth(s.handleSaveSettings))
 	s.mux.HandleFunc("GET /api/export", s.requireAuth(s.handleExport))
 	s.mux.HandleFunc("POST /api/import", s.requireAuth(s.handleImport))
+
+	s.mux.HandleFunc("GET /api/system/info", s.requireAuth(s.handleSystemInfo))
+	s.mux.HandleFunc("POST /api/system/proxy-switch", s.requireAuth(s.handleProxySwitch))
+	s.mux.HandleFunc("POST /api/system/autostart", s.requireAuth(s.handleSystemAutostart))
+	s.mux.HandleFunc("POST /api/system/restart", s.requireAuth(s.handleSystemRestart))
+	s.mux.HandleFunc("POST /api/system/upload-update", s.requireAuth(s.handleUploadUpdate))
+	s.mux.HandleFunc("POST /api/system/uninstall", s.requireAuth(s.handleSystemUninstall))
 
 	if s.staticFS != nil {
 		fileServer := http.FileServer(http.FS(s.staticFS))
@@ -792,11 +804,14 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
+	prev, _ := s.store.GetSettings()
 	var gs model.GlobalSettings
 	if err := decodeJSON(r, &gs); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	// Preserve master proxy pause switch managed by /api/system/proxy-switch
+	gs.ProxyPaused = prev.ProxyPaused
 	if err := s.store.SaveSettings(gs); err != nil {
 		writeError(w, http.StatusInternalServerError, "保存设置失败")
 		return

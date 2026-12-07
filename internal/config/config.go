@@ -16,6 +16,7 @@ type Config struct {
 	AdminPath      string // Optional secret admin entry path prefix (default "")
 	SecureCookie   bool
 	MaxBodyMB      int64
+	Version        string
 }
 
 func LoadFromEnv() Config {
