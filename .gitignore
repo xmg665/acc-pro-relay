@@ -1,0 +1,25 @@
+# Binaries & build artifacts
+acc-pro-relay
+*.exe
+dist/
+build/
+
+# Runtime SQLite databases & logs
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Certificates & local env secrets
+*.pem
+*.key
+*.crt
+relay.env
+.env
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,101 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Go Test & JS Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check Web UI JS syntax
+        run: node --check web/static/js/app.js
+
+      - name: Run Go vet & tests
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./...
+          go test -v -count=1 ./...
+
+  build-release:
+    name: Cross-Compile & Publish Release
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build multi-platform binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            VERSION="latest-$(git rev-parse --short HEAD)"
+          fi
+          LDFLAGS="-s -w -X main.version=${VERSION}"
+          echo "Building version: ${VERSION}"
+
+          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/acc-pro-relay-linux-amd64 ./cmd/relay
+          GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/acc-pro-relay-linux-arm64 ./cmd/relay
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/acc-pro-relay-windows-amd64.exe ./cmd/relay
+          GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/acc-pro-relay-darwin-amd64 ./cmd/relay
+          GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/acc-pro-relay-darwin-arm64 ./cmd/relay
+
+          cp deploy.sh dist/deploy.sh
+          chmod +x dist/deploy.sh
+          (cd dist && sha256sum acc-pro-relay-* deploy.sh > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Determine release tag
+        id: rel
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "name=acc-pro-relay ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+            echo "name=acc-pro-relay Latest Build" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: ${{ steps.rel.outputs.name }}
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            dist/acc-pro-relay-linux-amd64
+            dist/acc-pro-relay-linux-arm64
+            dist/acc-pro-relay-windows-amd64.exe
+            dist/acc-pro-relay-darwin-amd64
+            dist/acc-pro-relay-darwin-arm64
+            dist/deploy.sh
+            dist/SHA256SUMS.txt
