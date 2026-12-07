@@ -1352,7 +1352,7 @@ const App = {
   accProPreset() {
     return {
       id: 0,
-      name: "acc-pro 国内反代 (api9.seox9.com)",
+      name: "acc-pro 客户端 API 反代 (api9.seox9.com)",
       enabled: true,
       domains: ["*"],
       listen_port: 0,
@@ -1367,11 +1367,11 @@ const App = {
       retry_count: 2,
       retry_post_on_conn_err: true,
       preserve_host: false,
-      real_ip_header: "X-Forwarded-For",
+      real_ip_header: "",
       rate_limit_rpm: 240,
       rate_limit_burst: 60,
-      allowed_paths: ["/9f3k2m", "/api/v1"],
-      blocked_paths: ["/.env", "/wp-login.php"],
+      allowed_paths: ["/9f3k2m/"],
+      blocked_paths: ["/.env", "/wp-login.php", "/api/v1", "/admin"],
       ip_whitelist: [],
       ip_blacklist: [],
       upstreams: [
@@ -1398,14 +1398,13 @@ const App = {
       ],
       cache_rules: [
         { path_prefix: "/9f3k2m/g0c", exact: true, ttl_seconds: 60, ignore_origin_nocache: true, max_body_kb: 256 },
-        { path_prefix: "/api/v1/guest/comm/config", exact: true, ttl_seconds: 60, ignore_origin_nocache: true, max_body_kb: 256 },
-        { path_prefix: "/9f3k2m", exact: false, ttl_seconds: 0, ignore_origin_nocache: false, max_body_kb: 256 },
+        { path_prefix: "/9f3k2m/", exact: false, ttl_seconds: 0, ignore_origin_nocache: false, max_body_kb: 256 },
       ],
       req_headers_set: {},
       resp_headers_set: {},
       resp_headers_strip: ["Server", "X-Powered-By"],
       websocket_enabled: true,
-      note: "国内反代至 api9.seox9.com（主）+ 158.178.232.1（备）：缓存 g0c 60秒防击穿，自动 504 故障切换",
+      note: "按 acc-pro 客户端专用 /9f3k2m/* 全部 38 个接口反代（登录/拉节点s9m/订阅s8b/订单支付/工单/公告等），仅缓存 g0c 60秒，屏蔽 /api/v1 及扫描器",
     };
   },
 
@@ -1609,6 +1608,7 @@ const App = {
               <div class="form-group">
                 <label class="form-label">主动探活路径</label>
                 <input class="input mono" id="rf-hc-path" name="health_check_path" placeholder="/9f3k2m/g0c" value="${UI.esc(r.health_check_path || "")}">
+                <div class="form-hint">仅定时测活源站，不影响反代范围</div>
               </div>
               <div class="form-group">
                 <label class="form-label">连接超时 (秒)</label>
@@ -1622,12 +1622,14 @@ const App = {
 
             <div class="grid-2">
               <div class="form-group">
-                <label class="form-label">仅允许路径前缀（白名单，逗号分隔，留空不限）</label>
-                <input class="input mono" name="allowed_paths" placeholder="/9f3k2m" value="${UI.esc((r.allowed_paths || []).join(", "))}">
+                <label class="form-label">仅允许路径前缀（白名单，逗号分隔，留空=整站全部反代）</label>
+                <input class="input mono" name="allowed_paths" placeholder="/9f3k2m/" value="${UI.esc((r.allowed_paths || []).join(", "))}">
+                <div class="form-hint">填 <span class="mono">/9f3k2m/</span> 即完整反代 acc-pro 全部 38 个客户端接口（登录/拉节点/订阅/下单/支付/工单等）</div>
               </div>
               <div class="form-group">
                 <label class="form-label">屏蔽路径前缀（逗号分隔）</label>
-                <input class="input mono" name="blocked_paths" placeholder="/.env, /wp-login.php, /api/v1" value="${UI.esc((r.blocked_paths || []).join(", "))}">
+                <input class="input mono" name="blocked_paths" placeholder="/.env, /wp-login.php, /api/v1, /admin" value="${UI.esc((r.blocked_paths || []).join(", "))}">
+                <div class="form-hint">命中后直接在中转机拦截，不打海外源站</div>
               </div>
             </div>
 
@@ -1641,8 +1643,8 @@ const App = {
                 <input class="input" type="number" name="rate_limit_burst" value="${r.rate_limit_burst || 30}">
               </div>
               <div class="form-group">
-                <label class="form-label">信任真实 IP 头</label>
-                <input class="input mono" name="real_ip_header" placeholder="X-Forwarded-For" value="${UI.esc(r.real_ip_header || "")}">
+                <label class="form-label">信任真实 IP 头（直连公网请留空）</label>
+                <input class="input mono" name="real_ip_header" placeholder="前端挂CDN/Nginx才填 X-Forwarded-For" value="${UI.esc(r.real_ip_header || "")}">
               </div>
             </div>
 
