@@ -151,11 +151,11 @@ do_uninstall() {
 
 do_install() {
   auto_find_local_bin
-  local tmp_bin
-  tmp_bin="$(mktemp /tmp/acc-pro-relay.XXXXXX)"
-  trap 'rm -f "${tmp_bin}"' RETURN
-
   mkdir -p "${INSTALL_DIR}/data"
+  local tmp_bin
+  # Place temp file under INSTALL_DIR instead of /tmp to avoid /tmp noexec mount issues
+  tmp_bin="$(mktemp "${INSTALL_DIR}/.acc-pro-relay.XXXXXX")"
+  trap 'rm -f "${tmp_bin}"' RETURN
 
   if [[ -n "${LOCAL_BIN}" ]]; then
     if [[ ! -f "${LOCAL_BIN}" ]]; then
@@ -187,10 +187,16 @@ do_install() {
   fi
 
   chmod +x "${tmp_bin}"
-  if ! "${tmp_bin}" -version >/dev/null 2>&1; then
-    echo "❌ 二进制自检失败！请确认上传的是 ${ASSET_NAME}（当前架构 ${ARCH}）且文件完整。"
+  local ver_out=""
+  if ! ver_out="$("${tmp_bin}" -version 2>&1)"; then
+    echo "❌ 二进制自检失败！详情如下："
+    echo "   报错输出: ${ver_out}"
+    echo "   文件大小: $(ls -lh "${tmp_bin}" | awk '{print $5}')  SHA256: $(sha256sum "${tmp_bin}" | awk '{print $1}')"
+    echo "   文件类型: $(file "${tmp_bin}" 2>/dev/null || head -c 16 "${tmp_bin}" | od -tx1 -An)"
+    echo "   提示: 请确认上传已 100% 完成（linux-amd64 完整大小约 12.2 MB），且架构与当前机器 (${ARCH}) 匹配。"
     exit 1
   fi
+  echo "   自检通过: ${ver_out}"
 
   echo "[2/4] 安装二进制与环境配置..."
   local is_upgrade=0
