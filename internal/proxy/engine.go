@@ -703,17 +703,29 @@ func (e *Engine) serveCached(
 		body       []byte
 	}
 
+	leader := false
 	val, err, _ := e.sfGroup.Do(cacheKey, func() (any, error) {
+		leader = true
 		// Re-check inside singleflight in case another caller just populated it
 		if hit, ok := e.cache.Get(cacheKey); ok {
 			return &sfResult{resp: hit, upstream: "memory-cache", cacheable: true, statusCode: hit.StatusCode, headers: hit.Headers, body: hit.Body}, nil
 		}
 
+		// The shared origin fetch must not be tied to the first caller's connection:
+		// if that client disconnects, every caller waiting on this flight would get a 502.
+		// Detach from its cancellation but keep a hard upper bound on the fetch.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 60*time.Second)
+		defer cancel()
+
 		// Force identity encoding on cacheable origin fetches so cached bytes are always
 		// uncompressed and safe for any downstream client regardless of Accept-Encoding.
-		fetchReq := r.Clone(r.Context())
+		fetchReq := r.Clone(fetchCtx)
 		fetchReq.Header = cloneHeader(r.Header)
 		fetchReq.Header.Set("Accept-Encoding", "identity")
+		// Always fetch with GET: the cache key does not include the method, so a HEAD
+		// request must never store an empty body that later GETs would be served.
+		// writeCachedResponse already omits the body for HEAD clients.
+		fetchReq.Method = http.MethodGet
 
 		resp, usedUp, ferr := e.doUpstreamWithFailover(fetchReq, nil, cr, clientIP, isTLS)
 		if ferr != nil {
@@ -783,6 +795,13 @@ func (e *Engine) serveCached(
 	}
 
 	res := val.(*sfResult)
+	if res.resp == nil && !leader {
+		// The origin response was not cacheable (e.g. it carried Set-Cookie or Cache-Control: private),
+		// so it may be specific to the client that triggered the fetch. Never hand it to other
+		// waiting clients; fetch for this client on its own instead.
+		e.serveDynamic(w, r, cr, rc, gs, clientIP, isTLS, start)
+		return
+	}
 	logCacheStatus := "MISS"
 	if res.resp != nil {
 		writeCachedResponse(w, r, res.resp, cr, gs, "MISS")
@@ -975,6 +994,11 @@ func (e *Engine) doUpstreamWithFailover(
 		maxAttempts = 1
 	}
 
+	// A request body that was not buffered is consumed by the first attempt and cannot be
+	// replayed. This includes chunked uploads (ContentLength == -1), which the old
+	// "ContentLength > 0" check missed, so a retry would forward an empty body.
+	unreplayableBody := bodyBuf == nil && origReq.Body != nil && origReq.Body != http.NoBody && origReq.ContentLength != 0
+
 	var lastResp *http.Response
 	var lastErr error
 	var lastUp string
@@ -1012,8 +1036,8 @@ func (e *Engine) doUpstreamWithFailover(
 			if origReq.Context().Err() != nil {
 				break
 			}
-			// If we couldn't replay body, stop after attempt 0 unless body was empty
-			if bodyBuf == nil && origReq.ContentLength > 0 && !isIdempotentMethod(origReq.Method) {
+			// If we couldn't replay the body, stop after attempt 0
+			if unreplayableBody {
 				break
 			}
 			continue
@@ -1023,7 +1047,7 @@ func (e *Engine) doUpstreamWithFailover(
 			resp.StatusCode == http.StatusServiceUnavailable ||
 			resp.StatusCode == http.StatusGatewayTimeout {
 			e.markUpstreamFailure(up.key, resp.StatusCode, fmt.Sprintf("HTTP %d", resp.StatusCode))
-			if attempt+1 < maxAttempts && (isIdempotentMethod(origReq.Method) || bodyBuf != nil) {
+			if attempt+1 < maxAttempts && !unreplayableBody && (isIdempotentMethod(origReq.Method) || bodyBuf != nil) {
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 				_ = resp.Body.Close()
 				lastResp = nil
