@@ -547,9 +547,11 @@ const App = {
                   <div style="display:flex;align-items:center;gap:6px;max-width:100%;min-width:0;">
                     ${h.circuit_open
                       ? `<span class="badge badge-err" title="${UI.esc(h.last_error || "熔断冷却中")}">熔断中</span>`
-                      : (h.healthy
-                        ? `<span class="badge badge-ok">健康 ${h.latency_ms}ms</span>`
-                        : `<span class="badge badge-err badge-clip" title="${UI.esc(h.last_error || "异常")}">异常 ${UI.esc(UI.shortErr(h.last_error || ""))}</span>`)}
+                      : (!h.checked_at || String(h.checked_at).startsWith("0001-"))
+                        ? `<span class="badge">就绪（待流量）</span>`
+                        : (h.healthy
+                          ? `<span class="badge badge-ok">健康 ${h.latency_ms}ms</span>`
+                          : `<span class="badge badge-err badge-clip" title="${UI.esc(h.last_error || "异常")}">异常 ${UI.esc(UI.shortErr(h.last_error || ""))}</span>`)}
                   </div>
                 </div>
               `).join("")}
@@ -675,11 +677,12 @@ const App = {
 
         ${(r.upstreams || []).map((u) => {
           const h = State.healthMap[`${r.id}|${u.url}`];
+          const unchecked = !h || !h.checked_at || String(h.checked_at).startsWith("0001-");
           const badge = !u.enabled
             ? `<span class="badge">已禁用</span>`
-            : h
-              ? (h.healthy ? `<span class="badge badge-ok">● ${h.latency_ms}ms</span>` : `<span class="badge badge-err">● 异常</span>`)
-              : `<span class="badge">待探测</span>`;
+            : unchecked
+              ? `<span class="badge">待探测</span>`
+              : (h.healthy ? `<span class="badge badge-ok">● ${h.latency_ms}ms</span>` : `<span class="badge badge-err">● 异常</span>`);
           return `
             <div class="upstream-row">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
@@ -1627,8 +1630,8 @@ const App = {
       strip_prefix: false,
       force_https: false,
       load_balance: "failover",
-      health_check_path: "/9f3k2m/g0c",
-      health_interval_sec: 30,
+      health_check_path: "",
+      health_interval_sec: 300,
       connect_timeout_sec: 6,
       response_timeout_sec: 25,
       retry_count: 2,
@@ -1687,8 +1690,8 @@ const App = {
       strip_prefix: false,
       force_https: false,
       load_balance: "failover",
-      health_check_path: "/9f3k2m/g0c",
-      health_interval_sec: 30,
+      health_check_path: "",
+      health_interval_sec: 300,
       connect_timeout_sec: 6,
       response_timeout_sec: 25,
       retry_count: 2,
@@ -1871,12 +1874,20 @@ const App = {
             </div>
             <div id="caches-box"></div>
 
-            <div class="grid-3">
+            <div class="grid-2">
               <div class="form-group">
-                <label class="form-label">主动探活路径</label>
-                <input class="input mono" id="rf-hc-path" name="health_check_path" placeholder="/9f3k2m/g0c" value="${UI.esc(r.health_check_path || "")}">
-                <div class="form-hint">仅定时测活源站，不影响反代范围</div>
+                <label class="form-label">主动探活路径（留空=关闭定时探活）</label>
+                <input class="input mono" id="rf-hc-path" name="health_check_path" placeholder="留空关闭；如需探活可填 /9f3k2m/g0c" value="${UI.esc(r.health_check_path || "")}">
+                <div class="form-hint">留空仅靠真实流量被动熔断切换，不主动刷源站；填写后也会在空闲或已有真实流量时自动跳过</div>
               </div>
+              <div class="form-group">
+                <label class="form-label">主动探活间隔 (秒，默认 300)</label>
+                <input class="input" type="number" min="10" name="health_interval_sec" value="${r.health_interval_sec || 300}">
+                <div class="form-hint">仅在填了探活路径且无近期真实流量 / 故障恢复时探测，复用上游长连接</div>
+              </div>
+            </div>
+
+            <div class="grid-2">
               <div class="form-group">
                 <label class="form-label">连接超时 (秒)</label>
                 <input class="input" type="number" name="connect_timeout_sec" value="${r.connect_timeout_sec || 6}">
@@ -1972,7 +1983,8 @@ const App = {
         listen_port: Number(fd.get("listen_port") || 0),
         load_balance: fd.get("load_balance"),
         retry_count: Number(fd.get("retry_count") || 0),
-        health_check_path: fd.get("health_check_path"),
+        health_check_path: String(fd.get("health_check_path") || "").trim(),
+        health_interval_sec: Number(fd.get("health_interval_sec") || 300),
         connect_timeout_sec: Number(fd.get("connect_timeout_sec") || 6),
         response_timeout_sec: Number(fd.get("response_timeout_sec") || 25),
         allowed_paths: splitCSV(fd.get("allowed_paths")),

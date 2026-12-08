@@ -634,7 +634,7 @@ func (s *Server) handleProbeRoute(w http.ResponseWriter, r *http.Request) {
 	results := make([]model.UpstreamHealth, 0, len(route.Upstreams))
 	for _, u := range route.Upstreams {
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-		res := s.engine.ProbeSingle(ctx, *route, u)
+		res := s.engine.ProbeRouteUpstream(ctx, *route, u)
 		cancel()
 		results = append(results, res)
 	}

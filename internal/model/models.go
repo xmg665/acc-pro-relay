@@ -33,7 +33,7 @@ type Route struct {
 	Upstreams            []Upstream        `json:"upstreams"`               // Ordered / weighted upstream targets
 	LoadBalance          string            `json:"load_balance"`            // "failover" | "round_robin" | "lowest_latency"
 	HealthCheckPath      string            `json:"health_check_path"`       // e.g. "/9f3k2m/g0c" ("" disables active probe)
-	HealthIntervalSec    int               `json:"health_interval_sec"`     // Default 30s
+	HealthIntervalSec    int               `json:"health_interval_sec"`     // Default 300s (active probes skipped when idle or verified by real traffic)
 	ConnectTimeoutSec    int               `json:"connect_timeout_sec"`     // Default 6s
 	ResponseTimeoutSec   int               `json:"response_timeout_sec"`    // Default 25s
 	RetryCount           int               `json:"retry_count"`             // Retries on 502/503/504/connect error (default 2)

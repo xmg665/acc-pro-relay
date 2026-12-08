@@ -387,7 +387,7 @@ func NormalizeRoute(r *model.Route) {
 		r.LoadBalance = "failover"
 	}
 	if r.HealthIntervalSec <= 0 {
-		r.HealthIntervalSec = 30
+		r.HealthIntervalSec = 300
 	}
 	if r.ConnectTimeoutSec <= 0 {
 		r.ConnectTimeoutSec = 6

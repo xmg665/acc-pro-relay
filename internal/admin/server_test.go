@@ -1128,4 +1128,75 @@ func TestSystemOpsSwitchUploadUpdateAndUninstall(t *testing.T) {
 	}
 }
 
+func TestHealthDefaultsAndManualRouteProbeUpdatesState(t *testing.T) {
+	h := newTestHarness(t, "")
+	h.login()
+
+	var newConns atomic.Int64
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"pad":"` + strings.Repeat("a", 6000) + `"}`))
+	}))
+	origin.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	origin.Start()
+	defer origin.Close()
+
+	// 1) Creating a route without health_interval_sec defaults to 300s (not 30s)
+	resp, body := h.doJSON(http.MethodPost, "/api/routes", model.Route{
+		Name:       "probe-default-test",
+		Enabled:    true,
+		Domains:    []string{"*"},
+		PathPrefix: "/",
+		Upstreams:  []model.Upstream{{URL: origin.URL, Weight: 10, Enabled: true}},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create route failed: %d %s", resp.StatusCode, string(body))
+	}
+	var created struct {
+		Route model.Route `json:"route"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("unmarshal route: %v", err)
+	}
+	if created.Route.HealthIntervalSec != 300 {
+		t.Fatalf("expected default health_interval_sec=300, got %d", created.Route.HealthIntervalSec)
+	}
+
+	// 2) Send 1 real proxied request, then trigger manual POST /api/routes/{id}/probe:
+	//    it must reuse the live TCP connection AND immediately persist health state in GET /api/routes!
+	pResp, err := http.Get(h.proxySrv.URL + "/9f3k2m/g0c")
+	if err != nil {
+		t.Fatalf("proxy GET failed: %v", err)
+	}
+	_, _ = io.ReadAll(pResp.Body)
+	_ = pResp.Body.Close()
+
+	resp, body = h.doJSON(http.MethodPost, fmt.Sprintf("/api/routes/%d/probe", created.Route.ID), nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("manual route probe failed: %d %s", resp.StatusCode, string(body))
+	}
+	if newConns.Load() != 1 {
+		t.Fatalf("expected manual route probe to reuse existing keep-alive connection, got %d connections", newConns.Load())
+	}
+
+	resp, body = h.doJSON(http.MethodGet, "/api/routes", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list routes failed: %d %s", resp.StatusCode, string(body))
+	}
+	var listResp struct {
+		Health []model.UpstreamHealth `json:"health"`
+	}
+	if err := json.Unmarshal(body, &listResp); err != nil {
+		t.Fatalf("unmarshal list routes: %v", err)
+	}
+	if len(listResp.Health) != 1 || !listResp.Health[0].Healthy || listResp.Health[0].StatusCode != http.StatusOK || listResp.Health[0].CheckedAt.IsZero() {
+		t.Fatalf("expected manual probe to update recorded health state, got %+v", listResp.Health)
+	}
+}
+
+
 

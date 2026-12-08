@@ -26,9 +26,13 @@ import (
 )
 
 const (
-	maxRetryableBodyBytes = 256 << 10 // 256 KB: safely covers login/API JSON payloads
-	circuitThreshold      = 3
-	circuitCooldown       = 15 * time.Second
+	maxRetryableBodyBytes    = 256 << 10 // 256 KB: safely covers login/API JSON payloads
+	circuitThreshold         = 3
+	circuitCooldown          = 15 * time.Second
+	defaultHealthIntervalSec = 300
+	minHealthInterval        = 10 * time.Second
+	routeRecoveryProbeWindow = 5 * time.Minute
+	probeBodyDrainLimit      = 256 << 10 // drain up to 256 KB so HTTP/1.1 keep-alive connections are reused
 )
 
 var errTooLargeForCache = errors.New("response exceeds cache max_body_kb")
@@ -60,25 +64,29 @@ type routerSnapshot struct {
 }
 
 type upstreamHealthState struct {
-	mu           sync.RWMutex
-	routeID      int64
-	upstreamURL  string
-	healthy      bool
-	latencyMs    int64
-	statusCode   int
-	lastError    string
-	failStreak   int
-	circuitUntil time.Time
-	checkedAt    time.Time
+	mu            sync.RWMutex
+	routeID       int64
+	upstreamURL   string
+	healthy       bool
+	latencyMs     int64
+	statusCode    int
+	lastError     string
+	failStreak    int
+	circuitUntil  time.Time
+	checkedAt     time.Time
+	lastTrafficAt time.Time
+	lastProbeAt   time.Time
+	probing       atomic.Bool
 }
 
 type routeCounters struct {
-	routeID      int64
-	routeName    string
-	requests     atomic.Int64
-	errors5xx    atomic.Int64
-	cacheHits    atomic.Int64
-	totalLatMs   atomic.Int64
+	routeID             int64
+	routeName           string
+	requests            atomic.Int64
+	errors5xx           atomic.Int64
+	cacheHits           atomic.Int64
+	totalLatMs          atomic.Int64
+	lastTrafficUnixNano atomic.Int64
 }
 
 type Engine struct {
@@ -143,8 +151,10 @@ type Engine struct {
 	portMu        sync.Mutex
 	portListeners map[int]*http.Server
 
-	stopCh chan struct{}
-	once   sync.Once
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	stopCh     chan struct{}
+	once       sync.Once
 }
 
 type clientIPRecord struct {
@@ -170,6 +180,7 @@ type pathCounter struct {
 }
 
 func NewEngine() *Engine {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	e := &Engine{
 		startedAt:     time.Now().UTC(),
 		cache:         NewMemoryCache(2000, 64),
@@ -185,6 +196,8 @@ func NewEngine() *Engine {
 		logCap:        500,
 		logBuf:        make([]model.AccessLogEntry, 0, 500),
 		portListeners: make(map[int]*http.Server),
+		stopCtx:       stopCtx,
+		stopCancel:    stopCancel,
 		stopCh:        make(chan struct{}),
 	}
 	e.snap.Store(&routerSnapshot{
@@ -200,8 +213,14 @@ func (e *Engine) TLSManager() *TLSManager {
 
 func (e *Engine) Close() {
 	e.once.Do(func() {
+		if e.stopCancel != nil {
+			e.stopCancel()
+		}
 		close(e.stopCh)
 	})
+	if snap := e.snap.Load(); snap != nil {
+		closeSnapshotIdleConns(snap)
+	}
 	e.portMu.Lock()
 	defer e.portMu.Unlock()
 	for port, srv := range e.portListeners {
@@ -209,6 +228,20 @@ func (e *Engine) Close() {
 		_ = srv.Shutdown(ctx)
 		cancel()
 		delete(e.portListeners, port)
+	}
+}
+
+func closeSnapshotIdleConns(snap *routerSnapshot) {
+	if snap == nil {
+		return
+	}
+	for _, cr := range snap.routes {
+		for _, u := range cr.primaries {
+			u.transport.CloseIdleConnections()
+		}
+		for _, u := range cr.backups {
+			u.transport.CloseIdleConnections()
+		}
 	}
 }
 
@@ -322,12 +355,13 @@ func (e *Engine) Reload(routes []model.Route, settings model.GlobalSettings, cer
 	})
 
 	ver := e.version.Add(1)
-	e.snap.Store(&routerSnapshot{
+	prev := e.snap.Swap(&routerSnapshot{
 		version:  ver,
 		settings: settings,
 		routes:   compiled,
 		totalAll: len(routes),
 	})
+	closeSnapshotIdleConns(prev)
 
 	portErrs := e.reconcilePortListeners(desiredPorts)
 	return len(compiled), append(certErrs, portErrs...)
@@ -600,6 +634,9 @@ func (e *Engine) serveProxy(w http.ResponseWriter, r *http.Request, boundPort in
 			return
 		}
 	}
+
+	// Record real client traffic timestamp on this route (covers cached, WS, and dynamic requests)
+	rc.lastTrafficUnixNano.Store(start.UTC().UnixNano())
 
 	// 5. Smart Micro-Cache + Singleflight (only GET/HEAD without Authorization/Cookie!)
 	if cacheRule := matchCacheRule(r, cr.cfg.CacheRules); cacheRule != nil && cacheRule.TTLSeconds > 0 {
@@ -996,7 +1033,7 @@ func (e *Engine) doUpstreamWithFailover(
 			return resp, up.cfg.URL, nil
 		}
 
-		e.markUpstreamSuccess(up.key, resp.StatusCode, latMs)
+		e.markUpstreamSuccess(up.key, resp.StatusCode, latMs, true)
 		return resp, up.cfg.URL, nil
 	}
 
@@ -1110,55 +1147,263 @@ func (e *Engine) orderedUpstreams(cr *compiledRoute) []*compiledUpstream {
 func (e *Engine) healthLoop() {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
-	lastRun := make(map[int64]time.Time)
 
 	for {
 		select {
 		case <-e.stopCh:
 			return
 		case now := <-ticker.C:
-			snap := e.snap.Load()
-			if snap == nil {
+			e.runHealthCheckTick(now)
+		}
+	}
+}
+
+func (e *Engine) runHealthCheckTick(now time.Time) {
+	snap := e.snap.Load()
+	if snap == nil || snap.settings.ProxyPaused {
+		return
+	}
+
+	var wg sync.WaitGroup
+	for _, cr := range snap.routes {
+		if strings.TrimSpace(cr.cfg.HealthCheckPath) == "" {
+			continue
+		}
+		all := append(append([]*compiledUpstream{}, cr.primaries...), cr.backups...)
+		for _, up := range all {
+			if !e.shouldProbeUpstream(cr, up, now) {
 				continue
 			}
-			for _, cr := range snap.routes {
-				if strings.TrimSpace(cr.cfg.HealthCheckPath) == "" {
-					continue
-				}
-				interval := time.Duration(cr.cfg.HealthIntervalSec) * time.Second
-				if interval < 10*time.Second {
-					interval = 10 * time.Second
-				}
-				if t, ok := lastRun[cr.cfg.ID]; ok && now.Sub(t) < interval {
-					continue
-				}
-				lastRun[cr.cfg.ID] = now
-				go e.probeRoute(cr)
+			st := e.ensureHealthState(cr.cfg.ID, up.cfg.URL, up.key)
+			if !st.probing.CompareAndSwap(false, true) {
+				continue
+			}
+			wg.Add(1)
+			go func(route *compiledRoute, upstream *compiledUpstream, state *upstreamHealthState) {
+				defer wg.Done()
+				defer state.probing.Store(false)
+				e.probeCompiledUpstream(route, upstream, now)
+			}(cr, up, st)
+		}
+	}
+	wg.Wait()
+}
+
+func (e *Engine) shouldProbeUpstream(cr *compiledRoute, up *compiledUpstream, now time.Time) bool {
+	checkPath := strings.TrimSpace(cr.cfg.HealthCheckPath)
+	if checkPath == "" {
+		return false
+	}
+	nowUTC := now.UTC()
+
+	interval := time.Duration(cr.cfg.HealthIntervalSec) * time.Second
+	if interval <= 0 {
+		interval = time.Duration(defaultHealthIntervalSec) * time.Second
+	}
+	if interval < minHealthInterval {
+		interval = minHealthInterval
+	}
+
+	routeLastTraffic := e.routeLastTraffic(cr.cfg.ID)
+	st := e.ensureHealthState(cr.cfg.ID, up.cfg.URL, up.key)
+	st.mu.RLock()
+	healthy := st.healthy
+	failStreak := st.failStreak
+	circuitOpen := !st.circuitUntil.IsZero() && nowUTC.Before(st.circuitUntil)
+	lastTraffic := st.lastTrafficAt
+	lastProbe := st.lastProbeAt
+	lastChecked := st.checkedAt
+	st.mu.RUnlock()
+
+	// Unhealthy / degraded upstream: actively probe at configured interval to detect recovery
+	// while the route has had traffic within the recovery window.
+	if !healthy || failStreak > 0 || circuitOpen {
+		recoveryWindow := routeRecoveryProbeWindow
+		if interval*5 > recoveryWindow {
+			recoveryWindow = interval * 5
+		}
+		if routeLastTraffic.IsZero() || nowUTC.Sub(routeLastTraffic) > recoveryWindow {
+			return false
+		}
+		lastAttempt := lastProbe
+		if lastChecked.After(lastAttempt) {
+			lastAttempt = lastChecked
+		}
+		if !lastAttempt.IsZero() && nowUTC.Sub(lastAttempt) < interval {
+			return false
+		}
+		return true
+	}
+
+	// Healthy upstream checks: avoid redundant synthetic origin requests!
+	// 1) Single-upstream routes have nothing to fail over to or balance against; passive checks suffice.
+	if len(cr.primaries)+len(cr.backups) <= 1 {
+		return false
+	}
+	// 2) In failover mode, do not hammer backup upstreams while a primary upstream is healthy.
+	if up.cfg.Backup && cr.cfg.LoadBalance == "failover" && e.hasHealthyPrimary(cr, nowUTC) {
+		return false
+	}
+
+	effectiveInterval := interval
+	if cacheTTL := routeCacheTTLForPath(cr, checkPath); cacheTTL > 0 {
+		if cacheWindow := cacheTTL + 5*time.Second; cacheWindow > effectiveInterval {
+			effectiveInterval = cacheWindow
+		}
+	}
+
+	// 3) Skip probing healthy routes when idle (no recent client traffic at all).
+	if routeLastTraffic.IsZero() || nowUTC.Sub(routeLastTraffic) >= effectiveInterval {
+		return false
+	}
+	// 4) Skip probing when real upstream traffic already proved this upstream healthy.
+	if !lastTraffic.IsZero() && nowUTC.Sub(lastTraffic) < effectiveInterval {
+		return false
+	}
+	// 5) Respect probe interval between consecutive probes.
+	if !lastProbe.IsZero() && nowUTC.Sub(lastProbe) < effectiveInterval {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) routeLastTraffic(routeID int64) time.Time {
+	e.routeStatsMu.RLock()
+	rc := e.routeStats[routeID]
+	e.routeStatsMu.RUnlock()
+	if rc == nil {
+		return time.Time{}
+	}
+	ns := rc.lastTrafficUnixNano.Load()
+	if ns <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns).UTC()
+}
+
+func (e *Engine) hasHealthyPrimary(cr *compiledRoute, now time.Time) bool {
+	if len(cr.primaries) == 0 {
+		return false
+	}
+	for _, up := range cr.primaries {
+		e.healthMu.RLock()
+		st := e.health[up.key]
+		e.healthMu.RUnlock()
+		if st == nil {
+			return true
+		}
+		st.mu.RLock()
+		ok := st.healthy && st.failStreak == 0 && (st.circuitUntil.IsZero() || !now.Before(st.circuitUntil))
+		st.mu.RUnlock()
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+func routeCacheTTLForPath(cr *compiledRoute, checkPath string) time.Duration {
+	if checkPath == "" {
+		return 0
+	}
+	if !strings.HasPrefix(checkPath, "/") {
+		checkPath = "/" + checkPath
+	}
+	for i := range cr.cfg.CacheRules {
+		rule := &cr.cfg.CacheRules[i]
+		if rule.PathPrefix == "" {
+			continue
+		}
+		matched := false
+		if rule.Exact {
+			matched = checkPath == rule.PathPrefix
+		} else {
+			matched = strings.HasPrefix(checkPath, rule.PathPrefix)
+		}
+		if matched {
+			if rule.TTLSeconds > 0 {
+				return time.Duration(rule.TTLSeconds) * time.Second
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func (e *Engine) probeCompiledUpstream(cr *compiledRoute, up *compiledUpstream, now time.Time) {
+	ctx, cancel := context.WithTimeout(e.stopCtx, 6*time.Second)
+	res := e.probeWithTransport(ctx, cr.cfg, up.cfg, up.transport)
+	cancel()
+
+	st := e.ensureHealthState(cr.cfg.ID, up.cfg.URL, up.key)
+	st.mu.Lock()
+	st.lastProbeAt = now.UTC()
+	st.mu.Unlock()
+
+	if res.Healthy {
+		e.markUpstreamSuccess(up.key, res.StatusCode, res.LatencyMs, false)
+	} else {
+		e.markUpstreamFailure(up.key, res.StatusCode, res.LastError)
+	}
+}
+
+func (e *Engine) findCompiledUpstream(routeID int64, u model.Upstream) *compiledUpstream {
+	snap := e.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	targetURL := strings.TrimRight(strings.TrimSpace(u.URL), "/")
+	for _, cr := range snap.routes {
+		if cr.cfg.ID != routeID {
+			continue
+		}
+		for _, up := range append(append([]*compiledUpstream{}, cr.primaries...), cr.backups...) {
+			if up.cfg.URL == targetURL &&
+				up.cfg.SNI == u.SNI &&
+				up.cfg.HostHeader == u.HostHeader &&
+				up.cfg.InsecureTLS == u.InsecureTLS &&
+				up.cfg.UpstreamProxy == u.UpstreamProxy {
+				return up
 			}
 		}
 	}
+	return nil
 }
 
-func (e *Engine) probeRoute(cr *compiledRoute) {
-	all := append(append([]*compiledUpstream{}, cr.primaries...), cr.backups...)
-	for _, up := range all {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		res := e.ProbeSingle(ctx, cr.cfg, up.cfg)
-		cancel()
+// ProbeRouteUpstream executes an on-demand probe for a saved route upstream,
+// reusing its live connection pool when available and refreshing recorded health state.
+func (e *Engine) ProbeRouteUpstream(ctx context.Context, r model.Route, u model.Upstream) model.UpstreamHealth {
+	var res model.UpstreamHealth
+	var key string
+	if up := e.findCompiledUpstream(r.ID, u); up != nil {
+		key = up.key
+		res = e.probeWithTransport(ctx, r, u, up.transport)
+	} else {
+		res = e.ProbeSingle(ctx, r, u)
+	}
+	if key != "" {
+		st := e.ensureHealthState(r.ID, u.URL, key)
+		st.mu.Lock()
+		st.lastProbeAt = time.Now().UTC()
+		st.mu.Unlock()
 		if res.Healthy {
-			e.markUpstreamSuccess(up.key, res.StatusCode, res.LatencyMs)
+			e.markUpstreamSuccess(key, res.StatusCode, res.LatencyMs, false)
 		} else {
-			e.markUpstreamFailure(up.key, res.StatusCode, res.LastError)
+			e.markUpstreamFailure(key, res.StatusCode, res.LastError)
 		}
 	}
+	return res
 }
 
-// ProbeSingle executes an on-demand upstream probe (used by Web UI "测速探活" button).
+// ProbeSingle executes an ad-hoc upstream probe (used by Web UI "测试连通" button before saving).
 func (e *Engine) ProbeSingle(ctx context.Context, r model.Route, u model.Upstream) model.UpstreamHealth {
 	gs := e.snap.Load().settings
 	tr := buildUpstreamTransport(r, u, gs)
 	defer tr.CloseIdleConnections()
+	return e.probeWithTransport(ctx, r, u, tr)
+}
 
+func (e *Engine) probeWithTransport(ctx context.Context, r model.Route, u model.Upstream, tr *http.Transport) model.UpstreamHealth {
 	checkPath := strings.TrimSpace(r.HealthCheckPath)
 	if checkPath == "" {
 		checkPath = "/"
@@ -1181,6 +1426,11 @@ func (e *Engine) ProbeSingle(ctx context.Context, r model.Route, u model.Upstrea
 		req.Host = u.HostHeader
 	}
 	req.Header.Set("User-Agent", "acc-pro-relay-probe/1.0")
+	for k, v := range r.ReqHeadersSet {
+		if strings.TrimSpace(k) != "" {
+			req.Header.Set(k, v)
+		}
+	}
 
 	t0 := time.Now()
 	resp, err := tr.RoundTrip(req)
@@ -1195,7 +1445,8 @@ func (e *Engine) ProbeSingle(ctx context.Context, r model.Route, u model.Upstrea
 			CheckedAt:   time.Now().UTC(),
 		}
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	// Drain response body up to probeBodyDrainLimit so persistent keep-alive connections can be reused.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, probeBodyDrainLimit))
 	_ = resp.Body.Close()
 
 	healthy := resp.StatusCode >= 200 && resp.StatusCode < 500
@@ -1236,13 +1487,14 @@ func (e *Engine) ensureHealthState(routeID int64, upURL, key string) *upstreamHe
 	return st
 }
 
-func (e *Engine) markUpstreamSuccess(key string, statusCode int, latMs int64) {
+func (e *Engine) markUpstreamSuccess(key string, statusCode int, latMs int64, fromTraffic bool) {
 	e.healthMu.RLock()
 	st := e.health[key]
 	e.healthMu.RUnlock()
 	if st == nil {
 		return
 	}
+	now := time.Now().UTC()
 	st.mu.Lock()
 	st.healthy = true
 	st.statusCode = statusCode
@@ -1250,7 +1502,10 @@ func (e *Engine) markUpstreamSuccess(key string, statusCode int, latMs int64) {
 	st.lastError = ""
 	st.failStreak = 0
 	st.circuitUntil = time.Time{}
-	st.checkedAt = time.Now().UTC()
+	st.checkedAt = now
+	if fromTraffic {
+		st.lastTrafficAt = now
+	}
 	st.mu.Unlock()
 }
 
@@ -1261,15 +1516,16 @@ func (e *Engine) markUpstreamFailure(key string, statusCode int, errMsg string) 
 	if st == nil {
 		return
 	}
+	now := time.Now().UTC()
 	st.mu.Lock()
 	st.healthy = false
 	st.statusCode = statusCode
 	st.lastError = errMsg
 	st.failStreak++
 	if st.failStreak >= circuitThreshold {
-		st.circuitUntil = time.Now().Add(circuitCooldown)
+		st.circuitUntil = now.Add(circuitCooldown)
 	}
-	st.checkedAt = time.Now().UTC()
+	st.checkedAt = now
 	st.mu.Unlock()
 }
 
