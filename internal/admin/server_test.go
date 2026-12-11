@@ -1088,6 +1088,9 @@ func TestSystemOpsSwitchUploadUpdateAndUninstall(t *testing.T) {
 	if badResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid binary magic, got %d %s", badResp.StatusCode, string(badBody))
 	}
+	if !strings.Contains(string(badBody), `"steps"`) || !strings.Contains(string(badBody), `"status":"error"`) {
+		t.Fatalf("failed upload should return execution steps with error entry: %s", string(badBody))
+	}
 
 	// 3b) Valid platform magic header succeeds, swaps executable atomically, creates .bak, and invokes restart
 	var magic []byte
@@ -1108,6 +1111,20 @@ func TestSystemOpsSwitchUploadUpdateAndUninstall(t *testing.T) {
 	}
 	if !strings.Contains(string(okBody), hex.EncodeToString(expectedSum[:])) || !strings.Contains(string(okBody), "v2.0.0-uploaded") {
 		t.Fatalf("unexpected upload response: %s", string(okBody))
+	}
+	var okData struct {
+		Steps []struct {
+			Status string `json:"status"`
+			Msg    string `json:"msg"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal(okBody, &okData); err != nil || len(okData.Steps) < 5 {
+		t.Fatalf("expected execution steps in upload response: err=%v body=%s", err, string(okBody))
+	}
+	for _, st := range okData.Steps {
+		if st.Status == "error" {
+			t.Fatalf("successful upload should not contain error steps: %s", string(okBody))
+		}
 	}
 	if !restarted.Load() {
 		t.Fatalf("expected restart hook to be triggered after upload update")

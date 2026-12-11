@@ -1,5 +1,15 @@
 # 修改记录
 
+## 2026-12-11（在线更新上传进度与执行记录）
+- **修改文件**：
+  - `internal/admin/sysops.go`、`internal/admin/server_test.go`
+  - `web/static/js/app.js`、`web/static/css/styles.css`
+- **修改原因**：「设置 → 国内机离线上传在线更新」上传大文件时没有任何进度反馈，失败时也看不到卡在哪一步。现改为：
+  1. 前端改用 XHR 上传，实时显示进度条、百分比、已传/总大小、速度与剩余时间；上传完成后进度条切换为「服务器校验中」动画。
+  2. 后端 `POST /api/system/upload-update` 成功与失败响应均返回 `steps` 执行记录（定位程序、接收文件、文件头校验、写入临时文件 + SHA256、版本自检、备份 .bak、原子替换、重启），每步带时间与耗时。
+  3. 前端展示「📋 执行记录」，并保存到浏览器本地，服务重启刷新后仍可查看，且自动比对当前运行版本与上传版本是否一致。
+- **验证情况**：已测（`node --check web/static/js/app.js`、`go vet ./...`、`go test ./...` 通过；上传更新测试新增成功/失败响应 `steps` 字段断言）。
+
 ## 2026-12-11
 - **修改文件**：
   - `internal/geoip/geoip.go`、`internal/geoip/geoip_test.go`、`internal/geoip/db/ip2region_v4.xdb.gz`（新增）

@@ -412,23 +412,60 @@ func copyFileContent(src, dst string, mode os.FileMode) error {
 	return out.Sync()
 }
 
+// updateStep is one entry of the online-update execution record returned to the UI.
+type updateStep struct {
+	Time   string `json:"time"`
+	Status string `json:"status"` // ok | error | info
+	Msg    string `json:"msg"`
+	Ms     int64  `json:"ms"`
+}
+
+type updateStepLog struct {
+	steps []updateStep
+	last  time.Time
+}
+
+func newUpdateStepLog() *updateStepLog { return &updateStepLog{last: time.Now()} }
+
+func (l *updateStepLog) add(status, msg string) {
+	now := time.Now()
+	l.steps = append(l.steps, updateStep{
+		Time:   now.Format("15:04:05"),
+		Status: status,
+		Msg:    msg,
+		Ms:     now.Sub(l.last).Milliseconds(),
+	})
+	l.last = now
+}
+
+func (l *updateStepLog) ok(format string, a ...any)   { l.add("ok", fmt.Sprintf(format, a...)) }
+func (l *updateStepLog) info(format string, a ...any) { l.add("info", fmt.Sprintf(format, a...)) }
+
+// fail records the error step and writes it together with the full execution record.
+func (l *updateStepLog) fail(w http.ResponseWriter, status int, msg string) {
+	l.add("error", msg)
+	writeJSON(w, status, map[string]any{"error": msg, "steps": l.steps})
+}
+
 // handleUploadUpdate enables China servers without GitHub access to upload a compiled binary
 // directly in the Web UI, verify architecture & `-version`, atomically swap the executable, and self-restart.
 func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request) {
+	steps := newUpdateStepLog()
 	execPath, err := s.resolveExecPath()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "无法定位当前二进制路径: "+err.Error())
+		steps.fail(w, http.StatusInternalServerError, "无法定位当前二进制路径: "+err.Error())
 		return
 	}
 	execDir := filepath.Dir(execPath)
 	if !isDirWritable(execDir) {
-		writeError(w, http.StatusForbidden, "程序目录无写权限，无法在线替换二进制: "+execDir)
+		steps.fail(w, http.StatusForbidden, "程序目录无写权限，无法在线替换二进制: "+execDir)
 		return
 	}
+	steps.ok("定位当前程序 %s，目录可写", execPath)
 
 	r.Body = http.MaxBytesReader(w, r.Body, (maxUploadBinaryMB+2)<<20)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("解析上传文件失败（最大支持 %dMB）: %v", maxUploadBinaryMB, err))
+		steps.fail(w, http.StatusBadRequest, fmt.Sprintf("解析上传文件失败（最大支持 %dMB）: %v", maxUploadBinaryMB, err))
 		return
 	}
 	if r.MultipartForm != nil {
@@ -437,10 +474,11 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request) {
 
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "请选择要上传的新版本二进制文件 (字段名 file)")
+		steps.fail(w, http.StatusBadRequest, "请选择要上传的新版本二进制文件 (字段名 file)")
 		return
 	}
 	defer file.Close()
+	steps.ok("接收上传文件 %s (%d 字节)", hdr.Filename, hdr.Size)
 
 	// Write uploaded binary to a temp file in the SAME directory so os.Rename is atomic
 	tmpPattern := ".acc-pro-relay-update-*.bin"
@@ -449,7 +487,7 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	tmpFile, err := os.CreateTemp(execDir, tmpPattern)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "创建临时更新文件失败: "+err.Error())
+		steps.fail(w, http.StatusInternalServerError, "创建临时更新文件失败: "+err.Error())
 		return
 	}
 	tmpPath := tmpFile.Name()
@@ -465,35 +503,36 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request) {
 	nHead, readErr := io.ReadFull(file, headBuf[:])
 	if readErr != nil && readErr != io.ErrUnexpectedEOF {
 		_ = tmpFile.Close()
-		writeError(w, http.StatusBadRequest, "读取上传文件失败")
+		steps.fail(w, http.StatusBadRequest, "读取上传文件失败")
 		return
 	}
 	if err := checkBinaryMagic(headBuf[:nHead]); err != nil {
 		_ = tmpFile.Close()
-		writeError(w, http.StatusBadRequest, err.Error())
+		steps.fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if _, err := tmpFile.Write(headBuf[:nHead]); err != nil {
 		_ = tmpFile.Close()
-		writeError(w, http.StatusInternalServerError, "写入临时文件失败: "+err.Error())
+		steps.fail(w, http.StatusInternalServerError, "写入临时文件失败: "+err.Error())
 		return
 	}
 	_, _ = hasher.Write(headBuf[:nHead])
+	steps.ok("文件头校验通过（%s/%s 可执行格式）", runtime.GOOS, runtime.GOARCH)
 
 	copied, err := io.Copy(io.MultiWriter(tmpFile, hasher), file)
 	if err != nil {
 		_ = tmpFile.Close()
-		writeError(w, http.StatusInternalServerError, "保存上传文件失败: "+err.Error())
+		steps.fail(w, http.StatusInternalServerError, "保存上传文件失败: "+err.Error())
 		return
 	}
 	totalBytes := int64(nHead) + copied
 	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
-		writeError(w, http.StatusInternalServerError, "刷新临时文件失败: "+err.Error())
+		steps.fail(w, http.StatusInternalServerError, "刷新临时文件失败: "+err.Error())
 		return
 	}
 	if err := tmpFile.Close(); err != nil {
-		writeError(w, http.StatusInternalServerError, "关闭临时文件失败: "+err.Error())
+		steps.fail(w, http.StatusInternalServerError, "关闭临时文件失败: "+err.Error())
 		return
 	}
 
@@ -502,12 +541,13 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request) {
 		minBytes = s.sysHooks.MinUploadBytes
 	}
 	if totalBytes < minBytes {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("文件体积异常 (%d 字节)，请上传完整编译的 %s 二进制", totalBytes, expectedBinaryAssetName()))
+		steps.fail(w, http.StatusBadRequest, fmt.Sprintf("文件体积异常 (%d 字节)，请上传完整编译的 %s 二进制", totalBytes, expectedBinaryAssetName()))
 		return
 	}
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(tmpPath, 0755)
 	}
+	steps.ok("写入临时文件完成 (%d 字节, SHA256 %s)", totalBytes, hex.EncodeToString(hasher.Sum(nil)))
 
 	// Self-verify uploaded binary executes `-version` cleanly (catches wrong CPU arch arm64/amd64 or corrupt file!)
 	var newVersion string
@@ -522,13 +562,18 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request) {
 		newVersion = out
 	}
 	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("新版本自检未通过（可能架构不匹配或文件损坏，请核对 %s）: %v", expectedBinaryAssetName(), err))
+		steps.fail(w, http.StatusBadRequest, fmt.Sprintf("新版本自检未通过（可能架构不匹配或文件损坏，请核对 %s）: %v", expectedBinaryAssetName(), err))
 		return
 	}
+	steps.ok("新版本自检通过：%s", strings.TrimSpace(newVersion))
 
 	// Backup current binary before swapping
 	bakPath := execPath + ".bak"
-	_ = copyFileContent(execPath, bakPath, 0755)
+	if err := copyFileContent(execPath, bakPath, 0755); err != nil {
+		steps.info("备份旧版失败（继续更新）: %v", err)
+	} else {
+		steps.ok("已备份旧版为 %s", bakPath)
+	}
 
 	// Atomic replace: on Linux os.Rename replaces directory entry cleanly without ETXTBSY;
 	// on Windows rename running .exe to .old first, then move new binary into place.
@@ -536,21 +581,23 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request) {
 		oldPath := execPath + ".old"
 		_ = os.Remove(oldPath)
 		if err := os.Rename(execPath, oldPath); err != nil {
-			writeError(w, http.StatusInternalServerError, "替换 Windows 可执行文件失败: "+err.Error())
+			steps.fail(w, http.StatusInternalServerError, "替换 Windows 可执行文件失败: "+err.Error())
 			return
 		}
 		if err := os.Rename(tmpPath, execPath); err != nil {
 			_ = os.Rename(oldPath, execPath) // rollback
-			writeError(w, http.StatusInternalServerError, "写入新版可执行文件失败（已回滚）: "+err.Error())
+			steps.fail(w, http.StatusInternalServerError, "写入新版可执行文件失败（已回滚）: "+err.Error())
 			return
 		}
 	} else {
 		if err := os.Rename(tmpPath, execPath); err != nil {
-			writeError(w, http.StatusInternalServerError, "原子替换二进制失败: "+err.Error())
+			steps.fail(w, http.StatusInternalServerError, "原子替换二进制失败: "+err.Error())
 			return
 		}
 	}
 	cleanupTmp = false
+	steps.ok("原子替换可执行文件完成")
+	steps.info("即将平滑重启服务，重启后页面自动重连")
 
 	sumHex := hex.EncodeToString(hasher.Sum(nil))
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -560,6 +607,7 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request) {
 		"sha256":      sumHex,
 		"new_version": newVersion,
 		"restarting":  true,
+		"steps":       steps.steps,
 		"message":     fmt.Sprintf("新版本 (%s) 校验并替换成功，旧版已备份为 .bak，正在平滑重启...", newVersion),
 	})
 	if fl, ok := w.(http.Flusher); ok {
