@@ -134,6 +134,7 @@ type AccessLogEntry struct {
 	RouteID     int64     `json:"route_id"`
 	RouteName   string    `json:"route_name"`
 	ClientIP    string    `json:"client_ip"`
+	Geo         string    `json:"geo,omitempty"` // offline IP geolocation, filled at query time
 	Method      string    `json:"method"`
 	Host        string    `json:"host"`
 	Path        string    `json:"path"`
@@ -148,6 +149,7 @@ type AccessLogEntry struct {
 
 type OnlineIPStat struct {
 	ClientIP      string    `json:"client_ip"`
+	Geo           string    `json:"geo,omitempty"`
 	Requests      int64     `json:"requests"`
 	BytesOut      int64     `json:"bytes_out"`
 	Err4xx        int64     `json:"err_4xx"`
@@ -173,6 +175,7 @@ type TopPathStat struct {
 type BannedIP struct {
 	ID        int64      `json:"id"`
 	IP        string     `json:"ip"`
+	Geo       string     `json:"geo,omitempty"`
 	Reason    string     `json:"reason"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`

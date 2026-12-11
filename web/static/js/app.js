@@ -111,6 +111,11 @@ const API = {
 };
 
 const UI = {
+  // Offline IP geolocation label (filled by backend via ip2region).
+  geo(g, block = false) {
+    if (!g) return "";
+    return `<${block ? "div" : "span"} class="ip-geo" title="IP 归属地">📍 ${UI.esc(g)}</${block ? "div" : "span"}>`;
+  },
   esc(v) {
     return String(v ?? "")
       .replace(/&/g, "&amp;")
@@ -574,7 +579,7 @@ const App = {
                   ${m.recent_online_ips.map((ip) => `
                     <tr>
                       <td>${ip.online ? `<span class="badge badge-ok">在线</span>` : `<span class="badge">近期</span>`}</td>
-                      <td class="mono" style="white-space:nowrap;"><strong>${UI.esc(ip.client_ip)}</strong></td>
+                      <td class="mono" style="white-space:nowrap;"><strong>${UI.esc(ip.client_ip)}</strong>${UI.geo(ip.geo, true)}</td>
                       <td>${ip.requests}</td>
                       <td class="mono" style="white-space:nowrap;">${UI.fmtTime(ip.last_seen)}</td>
                       <td style="white-space:nowrap;">
@@ -769,7 +774,7 @@ const App = {
     if (sub === "online") {
       content = `
         <div class="filter-bar">
-          <input class="input" id="online-q" style="max-width:240px;" placeholder="搜索 IP / 路径 / User-Agent..." value="${UI.esc(of.q)}">
+          <input class="input" id="online-q" style="max-width:240px;" placeholder="搜索 IP / 归属地 / 路径 / UA..." value="${UI.esc(of.q)}">
           <select class="select" id="online-window" style="max-width:150px;">
             <option value="5" ${of.window === "5" ? "selected" : ""}>最近 5 分钟 (在线)</option>
             <option value="15" ${of.window === "15" ? "selected" : ""}>最近 15 分钟</option>
@@ -787,13 +792,14 @@ const App = {
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr><th>状态</th><th>客户端 IP</th><th>请求数</th><th>缓存命中</th><th>4xx / 5xx</th><th>出站流量</th><th>最近访问路径</th><th>最后活跃</th><th>操作</th></tr>
+                  <tr><th>状态</th><th>客户端 IP</th><th>归属地</th><th>请求数</th><th>缓存命中</th><th>4xx / 5xx</th><th>出站流量</th><th>最近访问路径</th><th>最后活跃</th><th>操作</th></tr>
                 </thead>
                 <tbody>
                   ${State.onlineIPs.map((item) => `
                     <tr>
                       <td>${item.online ? `<span class="badge badge-ok">● 在线</span>` : `<span class="badge">近期</span>`}</td>
                       <td class="mono"><strong>${UI.esc(item.client_ip)}</strong></td>
+                      <td class="ip-geo-cell">${item.geo ? UI.esc(item.geo) : `<span style="color:var(--text-muted);">-</span>`}</td>
                       <td><strong>${item.requests}</strong></td>
                       <td>${item.cache_hits}</td>
                       <td>${item.err_4xx} / <span style="color:${item.err_5xx > 0 ? "var(--danger)" : "inherit"};">${item.err_5xx}</span></td>
@@ -820,6 +826,7 @@ const App = {
                   <div style="display:flex;align-items:center;gap:6px;">
                     ${item.online ? `<span class="badge badge-ok">● 在线</span>` : `<span class="badge">近期</span>`}
                     <strong class="mono">${UI.esc(item.client_ip)}</strong>
+                    ${UI.geo(item.geo)}
                   </div>
                   <span class="mono" style="color:var(--text-muted);">${UI.fmtTime(item.last_seen)}</span>
                 </div>
@@ -862,6 +869,7 @@ const App = {
                   <div class="route-title-group">
                     <span class="badge badge-err">已封禁</span>
                     <strong class="mono">${UI.esc(b.ip)}</strong>
+                    ${UI.geo(b.geo)}
                     <span style="font-size:12.5px;color:var(--text-muted);">${UI.esc(b.reason || "手动封禁")}</span>
                   </div>
                   <div class="route-actions">
@@ -877,7 +885,7 @@ const App = {
     } else {
       content = `
         <div class="filter-bar">
-          <input class="input" id="log-q" style="max-width:240px;" placeholder="搜索 IP / 域名 / 路径 / UA..." value="${UI.esc(f.q)}">
+          <input class="input" id="log-q" style="max-width:240px;" placeholder="搜索 IP / 归属地 / 域名 / 路径..." value="${UI.esc(f.q)}">
           <select class="select" id="log-route" style="max-width:160px;">
             <option value="">全部路由</option>
             ${State.routes.map((r) => `<option value="${r.id}" ${String(f.route_id) === String(r.id) ? "selected" : ""}>${UI.esc(r.name)}</option>`).join("")}
@@ -919,7 +927,7 @@ const App = {
                   ${State.logs.map((l, idx) => `
                     <tr>
                       <td class="mono" style="white-space:nowrap;">${UI.fmtTime(l.time)}</td>
-                      <td class="mono" style="white-space:nowrap;">${UI.esc(l.client_ip)}</td>
+                      <td class="mono" style="white-space:nowrap;">${UI.esc(l.client_ip)}${UI.geo(l.geo, true)}</td>
                       <td class="mono" style="white-space:nowrap;">${l.latency_ms}ms</td>
                       <td class="mono" style="word-break:break-all;">
                         <span style="color:var(--text-muted);">${UI.esc(l.host)}</span> <strong>${UI.esc(l.method)}</strong> ${UI.esc(l.path)}
@@ -949,7 +957,7 @@ const App = {
                 </div>
                 <div class="mono" style="word-break:break-all;font-weight:600;">${UI.esc(l.method)} ${UI.esc(l.path)}</div>
                 <div style="margin-top:4px;color:var(--text-muted);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                  <span class="mono">IP: ${UI.esc(l.client_ip)}</span>
+                  <span class="mono">IP: ${UI.esc(l.client_ip)} ${UI.geo(l.geo)}</span>
                   <span class="mono">${UI.esc(l.host)}</span>
                 </div>
                 ${l.error ? `<div style="margin-top:4px;color:var(--danger);">${UI.esc(l.error)}</div>` : ""}
@@ -1528,6 +1536,7 @@ const App = {
             <div class="modal-body" style="font-size:13px;display:flex;flex-direction:column;gap:8px;">
               <div><strong>时间：</strong><span class="mono">${UI.esc(new Date(l.time).toLocaleString("zh-CN"))}</span></div>
               <div><strong>客户端 IP：</strong><span class="mono">${UI.esc(l.client_ip)}</span></div>
+              <div><strong>IP 归属地：</strong>${UI.esc(l.geo || "未知")}</div>
               <div><strong>命中路由：</strong>${UI.esc(l.route_name || "-")}</div>
               <div><strong>方法 / 域名：</strong><span class="mono">${UI.esc(l.method)} ${UI.esc(l.host)}</span></div>
               <div><strong>完整路径：</strong><div class="sub-box mono" style="margin:4px 0 0;word-break:break-all;">${UI.esc(l.path)}</div></div>

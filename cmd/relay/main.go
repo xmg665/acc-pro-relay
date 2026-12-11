@@ -10,12 +10,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/xmg665/acc-pro-relay/internal/admin"
 	"github.com/xmg665/acc-pro-relay/internal/config"
+	"github.com/xmg665/acc-pro-relay/internal/geoip"
 	"github.com/xmg665/acc-pro-relay/internal/proxy"
 	"github.com/xmg665/acc-pro-relay/internal/store"
 	"github.com/xmg665/acc-pro-relay/web"
@@ -50,6 +52,11 @@ func main() {
 		log.Fatalf("failed to open store: %v", err)
 	}
 	defer st.Close()
+
+	// Offline IP geolocation (ip2region). Warm it up in the background so the
+	// first page load of the online-IP view doesn't pay the db decompress cost.
+	geoip.Configure(filepath.Dir(cfg.DBPath))
+	go geoip.Lookup("1.1.1.1")
 
 	eng := proxy.NewEngine()
 	defer eng.Close()

@@ -3,6 +3,7 @@ module github.com/xmg665/acc-pro-relay
 go 1.27.4
 
 require (
+	github.com/lionsoul2014/ip2region/binding/golang v0.0.0-20261208031543-90ffc814a235
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sync v0.25.0
