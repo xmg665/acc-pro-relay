@@ -92,21 +92,36 @@ const API = {
   setAutostart(enabled) { return this.req("/api/system/autostart", { method: "POST", body: { enabled } }); },
   restartService() { return this.req("/api/system/restart", { method: "POST" }); },
   uninstallService(confirm, purge_data) { return this.req("/api/system/uninstall", { method: "POST", body: { confirm, purge_data } }); },
-  async uploadUpdate(file) {
-    const fd = new FormData();
-    fd.append("file", file);
-    const resp = await fetch(this.url("/api/system/upload-update"), {
-      method: "POST",
-      credentials: "same-origin",
-      body: fd,
+  // Uses XHR (not fetch) so the browser reports real upload progress via xhr.upload.onprogress.
+  uploadUpdate(file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const fd = new FormData();
+      fd.append("file", file);
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", this.url("/api/system/upload-update"));
+      xhr.withCredentials = true;
+      xhr.responseType = "text";
+      if (onProgress) {
+        xhr.upload.onprogress = (e) => onProgress({ phase: "upload", loaded: e.loaded, total: e.lengthComputable ? e.total : file.size });
+        xhr.upload.onload = () => onProgress({ phase: "verify", loaded: file.size, total: file.size });
+      }
+      xhr.onload = () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || "{}"); } catch { data = {}; }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+          return;
+        }
+        const err = new Error(data.error || `上传更新失败 (HTTP ${xhr.status})`);
+        err.status = xhr.status;
+        err.steps = data.steps || [];
+        reject(err);
+      };
+      xhr.onerror = () => reject(Object.assign(new Error("网络错误，上传中断"), { steps: [] }));
+      xhr.ontimeout = () => reject(Object.assign(new Error("上传超时"), { steps: [] }));
+      xhr.onabort = () => reject(Object.assign(new Error("上传已取消"), { steps: [] }));
+      xhr.send(fd);
     });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      const err = new Error(data.error || `上传更新失败 (HTTP ${resp.status})`);
-      err.status = resp.status;
-      throw err;
-    }
-    return data;
   },
 };
 
@@ -324,6 +339,39 @@ const App = {
     State.settings = gs;
     State.sysInfo = sys;
     this.render();
+  },
+
+  loadLastUpdateRecord() {
+    try { return JSON.parse(localStorage.getItem("accUploadUpdateRecord") || "null"); } catch { return null; }
+  },
+
+  saveLastUpdateRecord(rec) {
+    try { localStorage.setItem("accUploadUpdateRecord", JSON.stringify(rec)); } catch { /* ignore */ }
+  },
+
+  // Execution record of the last online update (kept in localStorage so it survives the restart reload).
+  renderUpdateLog(rec, runningVersion) {
+    if (!rec || !Array.isArray(rec.steps) || !rec.steps.length) return "";
+    const icon = { ok: "✅", error: "❌", info: "ℹ️" };
+    const rows = rec.steps.map((st) => `
+      <div class="update-log-row ${st.status === "error" ? "is-error" : ""}">
+        <span class="mono update-log-time">${UI.esc(st.time || "")}</span>
+        <span>${icon[st.status] || "•"}</span>
+        <span class="update-log-msg">${UI.esc(st.msg || "")}</span>
+        ${st.ms ? `<span class="mono update-log-ms">${UI.esc(st.ms)}ms</span>` : ""}
+      </div>`).join("");
+    let verdict = "";
+    if (rec.ok && rec.new_version && runningVersion) {
+      const matched = String(rec.new_version).trim().split(/\s+/).pop() === String(runningVersion).trim();
+      verdict = matched
+        ? `<div class="update-log-row"><span class="mono update-log-time"></span><span>✅</span><span class="update-log-msg">重启后当前运行版本 ${UI.esc(runningVersion)}，与上传版本一致</span></div>`
+        : `<div class="update-log-row is-error"><span class="mono update-log-time"></span><span>⚠️</span><span class="update-log-msg">当前运行版本 ${UI.esc(runningVersion)}，与上传版本 (${UI.esc(rec.new_version)}) 不一致，请检查服务是否已重启</span></div>`;
+    }
+    return `
+      <div class="update-log">
+        <div class="update-log-head">📋 执行记录 · ${UI.esc(rec.filename || "")} · ${UI.esc(rec.at || "")} · ${rec.ok ? "成功" : "失败"}</div>
+        ${rows}${verdict}
+      </div>`;
   },
 
   waitAndReloadAfterRestart(msg) {
@@ -1066,6 +1114,11 @@ const App = {
             <button type="button" class="btn btn-primary btn-sm" id="btn-upload-update" ${sys.can_self_update === false ? "disabled" : ""}>⬆️ 上传并在线更新</button>
           </div>
           <div id="upload-update-status" style="font-size:12px;color:var(--text-muted);margin-top:6px;"></div>
+          <div id="upload-update-progress" class="upload-progress" hidden>
+            <div class="upload-progress-track"><div class="upload-progress-bar" id="upload-update-bar"></div></div>
+            <div class="upload-progress-text mono" id="upload-update-progress-text"></div>
+          </div>
+          <div id="upload-update-log">${this.renderUpdateLog(this.loadLastUpdateRecord(), sys.version)}</div>
         </div>
 
         <div class="danger-zone">
@@ -1262,18 +1315,67 @@ const App = {
           return;
         }
         const statusEl = document.getElementById("upload-update-status");
+        const progEl = document.getElementById("upload-update-progress");
+        const barEl = document.getElementById("upload-update-bar");
+        const progText = document.getElementById("upload-update-progress-text");
+        const logEl = document.getElementById("upload-update-log");
+        const startedAt = Date.now();
+        const clientSteps = [];
+        const stamp = () => new Date().toTimeString().slice(0, 8);
+        clientSteps.push({ time: stamp(), status: "info", msg: `开始上传 ${file.name} (${UI.fmtBytes(file.size)})` });
         uploadBtn.disabled = true;
-        uploadBtn.textContent = "上传并校验中...";
-        if (statusEl) statusEl.textContent = `正在上传 ${file.name} (${UI.fmtBytes(file.size)}) 并执行架构与版本自检...`;
+        uploadInput.disabled = true;
+        uploadBtn.textContent = "上传中 0%";
+        if (statusEl) statusEl.textContent = `正在上传 ${file.name} (${UI.fmtBytes(file.size)})...`;
+        if (logEl) logEl.innerHTML = "";
+        if (progEl) progEl.hidden = false;
+        if (barEl) { barEl.style.width = "0%"; barEl.classList.remove("is-verify", "is-error"); }
+        let uploadDone = false;
+        const onProgress = ({ phase, loaded, total }) => {
+          const pct = total ? Math.min(100, Math.floor((loaded / total) * 100)) : 0;
+          const secs = Math.max(0.001, (Date.now() - startedAt) / 1000);
+          if (barEl) barEl.style.width = `${pct}%`;
+          if (phase === "upload" && !uploadDone) {
+            const speed = loaded / secs;
+            const eta = speed > 0 && total > loaded ? Math.ceil((total - loaded) / speed) : 0;
+            uploadBtn.textContent = `上传中 ${pct}%`;
+            if (progText) progText.textContent = `${pct}% · ${UI.fmtBytes(loaded)} / ${UI.fmtBytes(total)} · ${UI.fmtBytes(speed)}/s${eta ? ` · 剩余约 ${eta}s` : ""}`;
+          } else if (phase === "verify" && !uploadDone) {
+            uploadDone = true;
+            clientSteps.push({ time: stamp(), status: "ok", msg: `上传完成，用时 ${secs.toFixed(1)}s，平均 ${UI.fmtBytes(file.size / secs)}/s` });
+            uploadBtn.textContent = "服务器校验中...";
+            if (barEl) barEl.classList.add("is-verify");
+            if (progText) progText.textContent = `100% · 上传完成，服务器正在校验格式 / 架构 / 版本并替换...`;
+            if (statusEl) statusEl.textContent = "上传完成，服务器正在执行校验与替换...";
+          }
+        };
+        const finish = (ok, res, steps) => {
+          const rec = {
+            ok,
+            filename: file.name,
+            at: new Date().toLocaleString(),
+            new_version: res?.new_version || "",
+            steps: [...clientSteps, ...(steps || [])],
+          };
+          this.saveLastUpdateRecord(rec);
+          if (logEl) logEl.innerHTML = this.renderUpdateLog(rec);
+          return rec;
+        };
         try {
-          const res = await API.uploadUpdate(file);
+          const res = await API.uploadUpdate(file, onProgress);
+          finish(true, res, res.steps);
           if (statusEl) statusEl.textContent = res.message;
+          if (progText) progText.textContent = "✅ 更新成功，正在重启服务...";
           UI.toast(res.message);
-          this.waitAndReloadAfterRestart(res.message);
+          setTimeout(() => this.waitAndReloadAfterRestart(res.message), 1200);
         } catch (err) {
+          if (!uploadDone) clientSteps.push({ time: stamp(), status: "error", msg: `上传失败: ${err.message}` });
+          finish(false, null, err.steps);
           UI.toast(err.message, "error");
+          if (barEl) { barEl.classList.remove("is-verify"); barEl.classList.add("is-error"); }
           if (statusEl) statusEl.innerHTML = `<span style="color:var(--danger);">${UI.esc(err.message)}</span>`;
           uploadBtn.disabled = false;
+          uploadInput.disabled = false;
           uploadBtn.textContent = "⬆️ 上传并在线更新";
         }
       };
