@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xmg665/acc-pro-relay/internal/config"
+	"github.com/xmg665/acc-pro-relay/internal/geoip"
 	"github.com/xmg665/acc-pro-relay/internal/model"
 	"github.com/xmg665/acc-pro-relay/internal/proxy"
 	"github.com/xmg665/acc-pro-relay/internal/store"
@@ -358,16 +359,16 @@ func (s *Server) handleExportLogsCSV(w http.ResponseWriter, r *http.Request) {
 	items := s.engine.AccessLogs(1000, routeID, q.Get("status"), q.Get("method"), sinceMin, q.Get("q"))
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="relay-access-logs.csv"`)
-	_, _ = w.Write([]byte("\xEF\xBB\xBF时间,状态,缓存,耗时ms,方法,域名,路径,客户端IP,上游,UserAgent,错误\n"))
+	_, _ = w.Write([]byte("\xEF\xBB\xBF时间,状态,缓存,耗时ms,方法,域名,路径,客户端IP,归属地,上游,UserAgent,错误\n"))
 	esc := func(s string) string {
 		s = strings.ReplaceAll(s, `"`, `""`)
 		return `"` + s + `"`
 	}
 	for _, l := range items {
-		line := fmt.Sprintf("%s,%d,%s,%d,%s,%s,%s,%s,%s,%s,%s\n",
+		line := fmt.Sprintf("%s,%d,%s,%d,%s,%s,%s,%s,%s,%s,%s,%s\n",
 			esc(l.Time.Local().Format("2006-01-02 15:04:05")),
 			l.Status, esc(l.CacheStatus), l.LatencyMs, esc(l.Method),
-			esc(l.Host), esc(l.Path), esc(l.ClientIP), esc(l.Upstream),
+			esc(l.Host), esc(l.Path), esc(l.ClientIP), esc(l.Geo), esc(l.Upstream),
 			esc(l.UserAgent), esc(l.Error),
 		)
 		_, _ = w.Write([]byte(line))
@@ -397,6 +398,9 @@ func (s *Server) handleListBans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.engine.ReloadBans(list)
+	for i := range list {
+		list[i].Geo = geoip.LookupCIDR(list[i].IP)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": list})
 }
 

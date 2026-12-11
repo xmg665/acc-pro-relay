@@ -1,5 +1,13 @@
 # 修改记录
 
+## 2026-12-11
+- **修改文件**：
+  - `internal/geoip/geoip.go`、`internal/geoip/geoip_test.go`、`internal/geoip/db/ip2region_v4.xdb.gz`（新增）
+  - `internal/proxy/engine.go`、`internal/admin/server.go`、`internal/model/models.go`、`cmd/relay/main.go`
+  - `web/static/js/app.js`、`web/static/css/styles.css`、`README.md`、`go.mod`、`go.sum`
+- **修改原因**：在线 IP / 访问日志 / 封禁黑名单 / 总览中显示客户端 IP 归属地（国家 省份 城市 运营商）。使用 ip2region 离线库（IPv4 库 gzip 内置进二进制，约 +4 MB），查询全程本地完成不外发 IP，并带内存缓存；在线 IP 与日志搜索支持按归属地搜索（如「广东」「移动」）；CSV 导出新增「归属地」列。IPv6 需另外放置 `ip2region_v6.xdb`。
+- **验证情况**：已测（`go vet ./...`、`go test ./...`、`go test -race ./internal/geoip/` 通过；本地启动后 `/api/bans` 返回 `geo` 字段正确）。
+
 ## 2026-12-08
 - **修改文件**：
   - `internal/proxy/engine.go`

@@ -22,6 +22,7 @@ import (
 	xproxy "golang.org/x/net/proxy"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/xmg665/acc-pro-relay/internal/geoip"
 	"github.com/xmg665/acc-pro-relay/internal/model"
 )
 
@@ -1752,14 +1753,16 @@ func (e *Engine) OnlineIPs(windowMinutes int, sortBy string, query string) ([]mo
 		if rec.lastSeen.Before(windowCutoff) {
 			continue
 		}
+		geo := geoip.Lookup(rec.ip)
 		if q != "" {
-			hay := strings.ToLower(rec.ip + " " + rec.lastPath + " " + rec.lastRouteName + " " + rec.lastUA)
+			hay := strings.ToLower(rec.ip + " " + geo + " " + rec.lastPath + " " + rec.lastRouteName + " " + rec.lastUA)
 			if !strings.Contains(hay, q) {
 				continue
 			}
 		}
 		out = append(out, model.OnlineIPStat{
 			ClientIP:      rec.ip,
+			Geo:           geo,
 			Requests:      rec.requests,
 			BytesOut:      rec.bytesOut,
 			Err4xx:        rec.err4xx,
@@ -1874,8 +1877,9 @@ func (e *Engine) AccessLogs(limit int, routeID int64, statusClass string, method
 				}
 			}
 		}
+		ent.Geo = geoip.Lookup(ent.ClientIP)
 		if q != "" {
-			hay := strings.ToLower(ent.ClientIP + " " + ent.Host + " " + ent.Path + " " + ent.RouteName + " " + ent.Upstream + " " + ent.UserAgent + " " + ent.Error)
+			hay := strings.ToLower(ent.ClientIP + " " + ent.Geo + " " + ent.Host + " " + ent.Path + " " + ent.RouteName + " " + ent.Upstream + " " + ent.UserAgent + " " + ent.Error)
 			if !strings.Contains(hay, q) {
 				continue
 			}
