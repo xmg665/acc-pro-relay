@@ -670,9 +670,9 @@ func (e *Engine) serveCached(
 	if hit, ok := e.cache.Get(cacheKey); ok {
 		e.cacheHits.Add(1)
 		rc.cacheHits.Add(1)
-		writeCachedResponse(w, r, hit, cr, gs, "HIT")
+		hitBytes := writeCachedResponse(w, r, hit, cr, gs, "HIT")
 		lat := time.Since(start)
-		e.bytesOut.Add(int64(len(hit.Body)))
+		e.bytesOut.Add(hitBytes)
 		e.recordStatus(hit.StatusCode, lat)
 		rc.totalLatMs.Add(lat.Milliseconds())
 		e.appendLog(model.AccessLogEntry{
@@ -685,7 +685,7 @@ func (e *Engine) serveCached(
 			Path:        r.URL.RequestURI(),
 			Status:      hit.StatusCode,
 			LatencyMs:   lat.Milliseconds(),
-			BytesOut:    int64(len(hit.Body)),
+			BytesOut:    hitBytes,
 			CacheStatus: "HIT",
 			Upstream:    "memory-cache",
 			UserAgent:   r.UserAgent(),
@@ -741,7 +741,8 @@ func (e *Engine) serveCached(
 
 		hdrCopy := cloneHeader(resp.Header)
 		canCache := resp.StatusCode == http.StatusOK &&
-			resp.Header.Get("Set-Cookie") == ""
+			resp.Header.Get("Set-Cookie") == "" &&
+			detectCDNCache(resp.Header) != cdnStale // 防 CDN 假绿: never re-cache a CDN's stale copy
 		if canCache && !rule.IgnoreOriginNoCache {
 			cc := strings.ToLower(resp.Header.Get("Cache-Control"))
 			if strings.Contains(cc, "no-store") || strings.Contains(cc, "private") || strings.Contains(cc, "no-cache") {
@@ -766,6 +767,10 @@ func (e *Engine) serveCached(
 				StoredAt:   now,
 				ExpiresAt:  now.Add(time.Duration(rule.TTLSeconds) * time.Second),
 			}
+			// Compress once per cache fill instead of once per hit.
+			if responseCompressible(resp.StatusCode, hdrCopy, gs, int64(len(body))) {
+				crEntry.GzBody = gzipBytes(body, gs.GzipCompLevel)
+			}
 			e.cache.Set(cacheKey, crEntry)
 			res.resp = crEntry
 		}
@@ -785,19 +790,17 @@ func (e *Engine) serveCached(
 
 	res := val.(*sfResult)
 	logCacheStatus := "MISS"
+	var bytesOut int64
 	if res.resp != nil {
-		writeCachedResponse(w, r, res.resp, cr, gs, "MISS")
+		bytesOut = writeCachedResponse(w, r, res.resp, cr, gs, "MISS")
 	} else {
 		logCacheStatus = "BYPASS"
 		applyResponseHeaders(w.Header(), res.headers, cr, gs)
 		w.Header().Set("X-Relay-Cache", "BYPASS")
-		w.WriteHeader(res.statusCode)
-		if r.Method != http.MethodHead {
-			_, _ = w.Write(res.body)
-		}
+		bytesOut = writeBufferedBody(w, r, res.statusCode, res.body, nil, gs)
 	}
 	lat := time.Since(start)
-	e.bytesOut.Add(int64(len(res.body)))
+	e.bytesOut.Add(bytesOut)
 	e.recordStatus(res.statusCode, lat)
 	rc.totalLatMs.Add(lat.Milliseconds())
 	if res.statusCode >= 500 {
@@ -813,7 +816,7 @@ func (e *Engine) serveCached(
 		Path:        r.URL.RequestURI(),
 		Status:      res.statusCode,
 		LatencyMs:   lat.Milliseconds(),
-		BytesOut:    int64(len(res.body)),
+		BytesOut:    bytesOut,
 		CacheStatus: logCacheStatus,
 		Upstream:    res.upstream,
 		UserAgent:   r.UserAgent(),
@@ -859,15 +862,34 @@ func (e *Engine) serveDynamic(
 
 	applyResponseHeaders(w.Header(), resp.Header, cr, gs)
 	w.Header().Set("X-Relay-Cache", "BYPASS")
+
+	// Client API gzip for uncompressed origin responses (gzip_types / gzip_min_length / gzip_vary).
+	var gzw *gzipResponseWriter
+	if responseCompressible(resp.StatusCode, w.Header(), gs, resp.ContentLength) {
+		addVaryAcceptEncoding(w.Header())
+		if r.Method != http.MethodHead && clientAcceptsGzip(r) {
+			markGzipped(w.Header())
+			gzw = newGzipResponseWriter(w, gs.GzipCompLevel)
+		}
+	}
 	w.WriteHeader(resp.StatusCode)
 
 	var written int64
 	if r.Method != http.MethodHead {
+		var dst io.Writer = w
+		var flusher http.Flusher
+		flusher, _ = w.(http.Flusher)
+		if gzw != nil {
+			dst, flusher = gzw, gzw
+		}
 		// Stream SSE/chunked responses with immediate flush if content-type is text/event-stream
 		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-			written = copyWithFlush(w, resp.Body)
+			written = copyWithFlush(dst, flusher, resp.Body)
 		} else {
-			written, _ = io.Copy(w, resp.Body)
+			written, _ = io.Copy(dst, resp.Body)
+		}
+		if gzw != nil {
+			written = gzw.Close()
 		}
 	}
 
@@ -991,8 +1013,17 @@ func (e *Engine) doUpstreamWithFailover(
 			bodyReader = origReq.Body
 		}
 
-		outReq, err := http.NewRequestWithContext(origReq.Context(), origReq.Method, up.parsedURL.String(), bodyReader)
+		// 超时优化: when another upstream can still be tried, cap how long this attempt may
+		// wait for response headers so failover happens before the client gives up.
+		attemptCtx := origReq.Context()
+		var guard *headerTimeoutGuard
+		if attempt+1 < maxAttempts && (isIdempotentMethod(origReq.Method) || bodyBuf != nil) {
+			attemptCtx, guard = newHeaderTimeoutGuard(origReq.Context(), failoverHeaderTimeout(cr.cfg))
+		}
+
+		outReq, err := http.NewRequestWithContext(attemptCtx, origReq.Method, up.parsedURL.String(), bodyReader)
 		if err != nil {
+			guard.abort()
 			lastErr = err
 			continue
 		}
@@ -1006,6 +1037,7 @@ func (e *Engine) doUpstreamWithFailover(
 		t0 := time.Now()
 		resp, err := up.transport.RoundTrip(outReq)
 		latMs := time.Since(t0).Milliseconds()
+		resp, err = guard.finish(resp, err)
 
 		if err != nil {
 			e.markUpstreamFailure(up.key, 0, err.Error())
@@ -1034,7 +1066,22 @@ func (e *Engine) doUpstreamWithFailover(
 			return resp, up.cfg.URL, nil
 		}
 
-		e.markUpstreamSuccess(up.key, resp.StatusCode, latMs, true)
+		switch detectCDNCache(resp.Header) {
+		case cdnStale:
+			// CDN is masking a dead origin with stale content: count it as an upstream failure
+			// (circuit breaker), try the next upstream when possible, otherwise deliver it.
+			e.markUpstreamFailure(up.key, resp.StatusCode, fmt.Sprintf("HTTP %d CDN STALE（源站疑似不可达，防 CDN 假绿）", resp.StatusCode))
+			if attempt+1 < maxAttempts && (isIdempotentMethod(origReq.Method) || bodyBuf != nil) {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				lastErr = fmt.Errorf("upstream %s served CDN STALE content", up.cfg.URL)
+				continue
+			}
+		case cdnHit:
+			// Served from CDN cache without reaching the origin: not proof of health.
+		default:
+			e.markUpstreamSuccess(up.key, resp.StatusCode, latMs, true)
+		}
 		return resp, up.cfg.URL, nil
 	}
 
@@ -1332,7 +1379,7 @@ func routeCacheTTLForPath(cr *compiledRoute, checkPath string) time.Duration {
 }
 
 func (e *Engine) probeCompiledUpstream(cr *compiledRoute, up *compiledUpstream, now time.Time) {
-	ctx, cancel := context.WithTimeout(e.stopCtx, 6*time.Second)
+	ctx, cancel := context.WithTimeout(e.stopCtx, probeTimeout(cr.cfg))
 	res := e.probeWithTransport(ctx, cr.cfg, up.cfg, up.transport)
 	cancel()
 
@@ -1341,10 +1388,27 @@ func (e *Engine) probeCompiledUpstream(cr *compiledRoute, up *compiledUpstream, 
 	st.lastProbeAt = now.UTC()
 	st.mu.Unlock()
 
-	if res.Healthy {
-		e.markUpstreamSuccess(up.key, res.StatusCode, res.LatencyMs, false)
-	} else {
-		e.markUpstreamFailure(up.key, res.StatusCode, res.LastError)
+	e.applyProbeResult(up.key, res)
+}
+
+// applyProbeResult records a probe outcome. A probe answered from CDN cache (HIT) never
+// reached the origin, so it is neither success nor failure (防 CDN 假绿).
+func (e *Engine) applyProbeResult(key string, res model.UpstreamHealth) {
+	switch {
+	case res.Healthy && res.CDNCache == cdnHit.String():
+		e.healthMu.RLock()
+		st := e.health[key]
+		e.healthMu.RUnlock()
+		if st != nil {
+			st.mu.Lock()
+			st.lastError = res.LastError
+			st.checkedAt = time.Now().UTC()
+			st.mu.Unlock()
+		}
+	case res.Healthy:
+		e.markUpstreamSuccess(key, res.StatusCode, res.LatencyMs, false)
+	default:
+		e.markUpstreamFailure(key, res.StatusCode, res.LastError)
 	}
 }
 
@@ -1387,11 +1451,7 @@ func (e *Engine) ProbeRouteUpstream(ctx context.Context, r model.Route, u model.
 		st.mu.Lock()
 		st.lastProbeAt = time.Now().UTC()
 		st.mu.Unlock()
-		if res.Healthy {
-			e.markUpstreamSuccess(key, res.StatusCode, res.LatencyMs, false)
-		} else {
-			e.markUpstreamFailure(key, res.StatusCode, res.LastError)
-		}
+		e.applyProbeResult(key, res)
 	}
 	return res
 }
@@ -1412,7 +1472,7 @@ func (e *Engine) probeWithTransport(ctx context.Context, r model.Route, u model.
 	if !strings.HasPrefix(checkPath, "/") {
 		checkPath = "/" + checkPath
 	}
-	target := strings.TrimRight(u.URL, "/") + checkPath
+	target := withProbeCacheBuster(strings.TrimRight(u.URL, "/")+checkPath, time.Now())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return model.UpstreamHealth{
@@ -1432,6 +1492,9 @@ func (e *Engine) probeWithTransport(ctx context.Context, r model.Route, u model.
 			req.Header.Set(k, v)
 		}
 	}
+	// 防 CDN 假绿: ask every cache layer to go to the origin.
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
 
 	t0 := time.Now()
 	resp, err := tr.RoundTrip(req)
@@ -1455,6 +1518,14 @@ func (e *Engine) probeWithTransport(ctx context.Context, r model.Route, u model.
 	if !healthy {
 		errMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 	}
+	cdn := detectCDNCache(resp.Header)
+	switch {
+	case cdn == cdnStale:
+		healthy = false
+		errMsg = fmt.Sprintf("HTTP %d 但 CDN 返回陈旧缓存(STALE)，源站疑似不可达（防 CDN 假绿）", resp.StatusCode)
+	case cdn == cdnHit && healthy:
+		errMsg = "CDN 缓存命中(HIT)，未真正到达源站，本次探活不计为健康（防 CDN 假绿）"
+	}
 	return model.UpstreamHealth{
 		RouteID:     r.ID,
 		UpstreamURL: u.URL,
@@ -1462,6 +1533,7 @@ func (e *Engine) probeWithTransport(ctx context.Context, r model.Route, u model.
 		LatencyMs:   lat,
 		StatusCode:  resp.StatusCode,
 		LastError:   errMsg,
+		CDNCache:    cdn.String(),
 		CheckedAt:   time.Now().UTC(),
 	}
 }
@@ -1621,6 +1693,10 @@ func (e *Engine) finishSimple(
 	lat := time.Since(start)
 	e.recordStatus(status, lat)
 	rc.totalLatMs.Add(lat.Milliseconds())
+	if status >= 500 || status == http.StatusTooManyRequests {
+		// 防 CDN 假绿: a CDN in front of the relay must not cache relay-generated errors.
+		setNoStore(w.Header())
+	}
 	http.Error(w, http.StatusText(status), status)
 	e.appendLog(model.AccessLogEntry{
 		Time:        start,
@@ -2102,7 +2178,7 @@ func isPathAllowed(path string, allowed []string) bool {
 	return false
 }
 
-func writeCachedResponse(w http.ResponseWriter, r *http.Request, hit *CachedResponse, cr *compiledRoute, gs model.GlobalSettings, cacheStatus string) {
+func writeCachedResponse(w http.ResponseWriter, r *http.Request, hit *CachedResponse, cr *compiledRoute, gs model.GlobalSettings, cacheStatus string) int64 {
 	applyResponseHeaders(w.Header(), hit.Headers, cr, gs)
 	w.Header().Set("X-Relay-Cache", cacheStatus)
 	age := int(time.Since(hit.StoredAt).Seconds())
@@ -2110,11 +2186,32 @@ func writeCachedResponse(w http.ResponseWriter, r *http.Request, hit *CachedResp
 		age = 0
 	}
 	w.Header().Set("Age", strconv.Itoa(age))
-	w.Header().Set("Content-Length", strconv.Itoa(len(hit.Body)))
-	w.WriteHeader(hit.StatusCode)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(hit.Body)
+	return writeBufferedBody(w, r, hit.StatusCode, hit.Body, hit.GzBody, gs)
+}
+
+// writeBufferedBody writes a fully buffered body, gzip-compressing it for clients that
+// accept gzip when the response is eligible (gzip_types / gzip_min_length). gzBody may
+// carry a pre-compressed copy. Returns the number of body bytes sent to the client.
+func writeBufferedBody(w http.ResponseWriter, r *http.Request, status int, body, gzBody []byte, gs model.GlobalSettings) int64 {
+	h := w.Header()
+	out := body
+	if responseCompressible(status, h, gs, int64(len(body))) {
+		addVaryAcceptEncoding(h)
+		if clientAcceptsGzip(r) {
+			if gzBody == nil {
+				gzBody = gzipBytes(body, gs.GzipCompLevel)
+			}
+			markGzipped(h)
+			out = gzBody
+		}
 	}
+	h.Set("Content-Length", strconv.Itoa(len(out)))
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return 0
+	}
+	n, _ := w.Write(out)
+	return int64(n)
 }
 
 func applyResponseHeaders(dst, src http.Header, cr *compiledRoute, gs model.GlobalSettings) {
@@ -2229,8 +2326,7 @@ func removeHopByHopHeaders(h http.Header, keepUpgrade bool) {
 	}
 }
 
-func copyWithFlush(w http.ResponseWriter, src io.Reader) int64 {
-	flusher, _ := w.(http.Flusher)
+func copyWithFlush(w io.Writer, flusher http.Flusher, src io.Reader) int64 {
 	buf := make([]byte, 16*1024)
 	var total int64
 	for {

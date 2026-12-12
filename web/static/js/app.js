@@ -1189,6 +1189,25 @@ const App = {
                 <span>隐藏上游 Server / X-Powered-By 响应头</span>
               </label>
             </div>
+            <h4 style="margin:4px 0 10px;font-size:14px;">客户端 API gzip 压缩</h4>
+            <label class="checkbox-line" style="margin-bottom:10px;">
+              <input type="checkbox" name="gzip_enabled" ${s.gzip_enabled !== false ? "checked" : ""}>
+              <span>开启 gzip（源站未压缩的响应由中转压缩后下发，自动带 Vary: Accept-Encoding）</span>
+            </label>
+            <div class="grid-2">
+              <div class="form-group">
+                <label class="form-label">最小压缩长度 (字节)</label>
+                <input class="input" type="number" min="0" name="gzip_min_length" value="${s.gzip_min_length ?? 1024}">
+              </div>
+              <div class="form-group">
+                <label class="form-label">压缩级别 (1-9)</label>
+                <input class="input" type="number" min="1" max="9" name="gzip_comp_level" value="${s.gzip_comp_level || 5}">
+              </div>
+            </div>
+            <div class="form-group">
+              <label class="form-label">压缩类型 gzip_types（空格或逗号分隔）</label>
+              <input class="input mono" name="gzip_types" value="${UI.esc((s.gzip_types || []).join(" "))}">
+            </div>
             <button type="submit" class="btn btn-primary">保存并立即生效</button>
           </form>
         </div>
@@ -1685,6 +1704,10 @@ const App = {
             default_block_status: Number(fd.get("default_block_status")),
             enable_http2_upstream: sForm.querySelector("[name='enable_http2_upstream']").checked,
             hide_server_banner: sForm.querySelector("[name='hide_server_banner']").checked,
+            gzip_enabled: sForm.querySelector("[name='gzip_enabled']").checked,
+            gzip_min_length: Number(fd.get("gzip_min_length")),
+            gzip_comp_level: Number(fd.get("gzip_comp_level")),
+            gzip_types: String(fd.get("gzip_types") || "").split(/[\s,]+/).filter(Boolean),
           });
           State.settings = res.settings;
           UI.toast(res.message);

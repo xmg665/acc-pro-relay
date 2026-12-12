@@ -124,5 +124,14 @@ docker compose up -d --build
    real_ip_header X-Real-IP;
    real_ip_recursive on;
    ```
-3. **隐藏后台端口**：安全组仅对自己的固定 IP 开放 `:19090`，或设置 `RELAY_ADMIN_PATH=/随机路径` 防止扫描。
-4. **SSL 证书热加载**：在「SSL 证书」页粘贴域名的 PEM 公钥（含中间证书链）与私钥，即可在 `:443` 毫秒级热生效，支持泛域名 `*.example.com`。
+3. **客户端 API 压缩、防 CDN 假绿与超时（内置，默认开启）**：中转已内置等同下列 Nginx 配置的 gzip（「设置 → 客户端 API gzip 压缩」可调），源站无需再为中转单独开启：
+   ```nginx
+   gzip on;
+   gzip_min_length 1k;
+   gzip_comp_level 5;
+   gzip_vary on;
+   gzip_types text/plain text/css application/json application/javascript text/xml application/xml text/yaml application/x-yaml;
+   ```
+   上游在 CDN 后面时，探活自动绕过 CDN 缓存；CDN 返回 `STALE` 视为源站故障并切备用上游，`HIT` 不算健康证明。还有备用上游时，单次等待响应头最长 5–10 秒即切换。
+4. **隐藏后台端口**：安全组仅对自己的固定 IP 开放 `:19090`，或设置 `RELAY_ADMIN_PATH=/随机路径` 防止扫描。
+5. **SSL 证书热加载**：在「SSL 证书」页粘贴域名的 PEM 公钥（含中间证书链）与私钥，即可在 `:443` 毫秒级热生效，支持泛域名 `*.example.com`。

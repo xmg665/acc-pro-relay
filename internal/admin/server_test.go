@@ -1217,3 +1217,38 @@ func TestHealthDefaultsAndManualRouteProbeUpdatesState(t *testing.T) {
 
 
 
+
+func TestSettingsGzipDefaultsAndPartialSavePreserved(t *testing.T) {
+	h := newTestHarness(t, "")
+	h.login()
+
+	resp, body := h.doJSON(http.MethodGet, "/api/settings", nil)
+	var gs model.GlobalSettings
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &gs) != nil {
+		t.Fatalf("get settings failed: %d %s", resp.StatusCode, body)
+	}
+	if !gs.GzipEnabled || gs.GzipMinLength != 1024 || gs.GzipCompLevel != 5 || len(gs.GzipTypes) != len(model.DefaultGzipTypes) {
+		t.Fatalf("unexpected gzip defaults: %+v", gs)
+	}
+
+	// Custom gzip settings, level out of range gets normalized.
+	resp, _ = h.doJSON(http.MethodPut, "/api/settings", map[string]any{
+		"gzip_enabled": true, "gzip_min_length": 2048, "gzip_comp_level": 42,
+		"gzip_types": []string{" Application/JSON ", "text/yaml", "text/yaml"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save failed: %d", resp.StatusCode)
+	}
+	// An older panel that does not know gzip_* fields must not wipe them.
+	resp, _ = h.doJSON(http.MethodPut, "/api/settings", map[string]any{"site_title": "x", "log_ring_size": 500})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("partial save failed: %d", resp.StatusCode)
+	}
+	_, body = h.doJSON(http.MethodGet, "/api/settings", nil)
+	gs = model.GlobalSettings{}
+	_ = json.Unmarshal(body, &gs)
+	if !gs.GzipEnabled || gs.GzipMinLength != 2048 || gs.GzipCompLevel != 5 ||
+		strings.Join(gs.GzipTypes, ",") != "application/json,text/yaml" || gs.SiteTitle != "x" {
+		t.Fatalf("gzip settings not preserved/normalized: %+v", gs)
+	}
+}
