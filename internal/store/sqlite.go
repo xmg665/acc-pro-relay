@@ -369,6 +369,25 @@ func normalizeSettings(gs *model.GlobalSettings) {
 	if gs.DefaultBlockStatus != 403 && gs.DefaultBlockStatus != 404 {
 		gs.DefaultBlockStatus = 404
 	}
+	if gs.GzipMinLength < 0 {
+		gs.GzipMinLength = 1024
+	}
+	if gs.GzipCompLevel < 1 || gs.GzipCompLevel > 9 {
+		gs.GzipCompLevel = 5
+	}
+	types := make([]string, 0, len(gs.GzipTypes))
+	seen := map[string]bool{}
+	for _, t := range gs.GzipTypes {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t != "" && !seen[t] {
+			seen[t] = true
+			types = append(types, t)
+		}
+	}
+	if len(types) == 0 {
+		types = append(types, model.DefaultGzipTypes...)
+	}
+	gs.GzipTypes = types
 }
 
 // --- Routes ---

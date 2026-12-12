@@ -1,5 +1,17 @@
 # 修改记录
 
+## 2026-12-12（客户端 API 压缩、防 CDN 假绿与超时优化）
+- **修改文件**：
+  - `internal/proxy/compress.go`（新增）、`internal/proxy/cdnguard.go`（新增）、`internal/proxy/timeouts.go`（新增）、`internal/proxy/apiopt_test.go`（新增）
+  - `internal/proxy/engine.go`、`internal/proxy/cache.go`
+  - `internal/model/models.go`、`internal/store/sqlite.go`、`internal/admin/server.go`、`internal/admin/server_test.go`
+  - `web/static/js/app.js`、`README.md`
+- **修改原因**：
+  1. **客户端 API gzip**：按 `gzip on; gzip_min_length 1k; gzip_comp_level 5; gzip_vary on; gzip_types text/plain text/css application/json application/javascript text/xml application/xml text/yaml application/x-yaml;` 在中转层实现压缩。源站未压缩的响应（含微缓存命中，之前缓存一律以明文下发）对支持 gzip 的客户端压缩下发，自动加 `Vary: Accept-Encoding`、强 ETag 转弱 ETag；源站已压缩的原样透传不二次压缩；尊重 `gzip;q=0`、`no-transform`、206/304。缓存条目在回源时压缩一次，命中时不再重复压缩。「设置」页新增开关、最小长度、级别、类型配置，默认即上述参数；旧版面板保存设置不会清空这些字段。
+  2. **防 CDN 假绿**：上游在 CDN 后面时，CDN 用缓存返回 200 会让已挂的源站一直显示「绿色健康」并阻止切备。现在：探活自动加 `_acc_probe=` 防缓存参数和 `Cache-Control: no-cache`；探活/真实流量响应若带 `CF-Cache-Status` / `X-Cache` / `X-Cache-Status` 等标头显示 **STALE/UPDATING**（CDN 回不了源）则记为上游故障，有备用上游时立即切到下一个上游（只有单上游时才下发陈旧内容），且不写入中转微缓存；显示 **HIT** 的响应未到达源站，不再算作健康证明（不会让失败的上游「变绿」，也不会让智能探活误跳过）。中转自身生成的 502/504/429 加 `Cache-Control: no-store`，防止前置 CDN 缓存错误页。
+  3. **超时优化**：还有备用上游可试时，单次回源等待响应头最长为「响应超时 / 2」（限制在 5–10 秒，默认 25s 路由即 10 秒），超时立即切下一个上游，避免卡死的主源把客户端约 10–15 秒的等待预算耗光；最后一个上游仍用完整响应超时，响应头到达后的慢速流式响应体不受影响。主动探活超时由固定 6 秒改为「连接超时 + min(响应超时, 10s)」（上限 20 秒，默认 16 秒），减少跨境慢链路的误判红。
+- **验证情况**：已测（`node --check web/static/js/app.js`、`go vet ./...`、`go test ./...`、`go test -race ./internal/proxy/` 通过；新增 gzip 缓存/动态/阈值/类型/透传/关闭、CDN STALE 切备与熔断、HIT 不算健康、探活防缓存参数、卡死主源 5 秒切备、慢速流不被截断、502 带 no-store、设置默认值与部分保存保留等测试）。
+
 ## 2026-12-11（在线更新上传进度与执行记录）
 - **修改文件**：
   - `internal/admin/sysops.go`、`internal/admin/server_test.go`

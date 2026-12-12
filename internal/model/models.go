@@ -81,6 +81,18 @@ type GlobalSettings struct {
 	EnableHTTP2Upstream  bool   `json:"enable_http2_upstream"`   // Default true
 	HideServerBanner     bool   `json:"hide_server_banner"`      // Default true
 	ProxyPaused          bool   `json:"proxy_paused"`            // Master switch: true = pause all public reverse proxy traffic
+
+	// Client API gzip (mirrors nginx: gzip on; gzip_min_length 1k; gzip_comp_level 5; gzip_vary on; gzip_types ...)
+	GzipEnabled   bool     `json:"gzip_enabled"`    // Default true
+	GzipMinLength int      `json:"gzip_min_length"` // Bytes, default 1024
+	GzipCompLevel int      `json:"gzip_comp_level"` // 1-9, default 5
+	GzipTypes     []string `json:"gzip_types"`      // MIME types eligible for gzip
+}
+
+// DefaultGzipTypes is the default gzip_types list for client API responses.
+var DefaultGzipTypes = []string{
+	"text/plain", "text/css", "application/json", "application/javascript",
+	"text/xml", "application/xml", "text/yaml", "application/x-yaml",
 }
 
 type SystemInfo struct {
@@ -113,6 +125,10 @@ func DefaultGlobalSettings() GlobalSettings {
 		DefaultBlockStatus:  404,
 		EnableHTTP2Upstream: true,
 		HideServerBanner:    true,
+		GzipEnabled:         true,
+		GzipMinLength:       1024,
+		GzipCompLevel:       5,
+		GzipTypes:           append([]string(nil), DefaultGzipTypes...),
 	}
 }
 
@@ -125,6 +141,7 @@ type UpstreamHealth struct {
 	LastError    string    `json:"last_error,omitempty"`
 	FailStreak   int       `json:"fail_streak"`
 	CircuitOpen  bool      `json:"circuit_open"`
+	CDNCache     string    `json:"cdn_cache,omitempty"` // "HIT" / "STALE" when a CDN answered the probe from cache
 	CheckedAt    time.Time `json:"checked_at"`
 }
 

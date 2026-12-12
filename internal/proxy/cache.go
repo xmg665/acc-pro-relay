@@ -12,6 +12,7 @@ type CachedResponse struct {
 	StatusCode int
 	Headers    http.Header
 	Body       []byte
+	GzBody     []byte // pre-compressed gzip body (client API gzip), nil when not eligible
 	ExpiresAt  time.Time
 	StoredAt   time.Time
 }
@@ -78,7 +79,7 @@ func (c *MemoryCache) Set(key string, resp *CachedResponse) {
 	if resp == nil {
 		return
 	}
-	size := int64(len(resp.Body)) + 256
+	size := int64(len(resp.Body)+len(resp.GzBody)) + 256
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if size > c.maxBytes/4 {

@@ -809,7 +809,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	prev, _ := s.store.GetSettings()
-	var gs model.GlobalSettings
+	// Start from saved settings so fields omitted by older panels (e.g. gzip_*) keep their values.
+	gs := prev
 	if err := decodeJSON(r, &gs); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
